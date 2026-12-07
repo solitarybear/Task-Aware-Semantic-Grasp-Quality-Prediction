@@ -1,12 +1,18 @@
 # SemGrasp-Minor — Task-Aware Semantic Grasp Quality Prediction
 
-Given **an image of an object**, **a candidate grasp point** and **a task**
-(`use` or `handover`), predict whether the grasp is right for that task, how
-stable it is and how physically plausible it is. The three predictions are
-fused into a **Grasp Quality Score (GQS)** that ranks the candidates.
+**Task-conditioned visual ranking.** Given **an image of an object**, **a task** (a label such as
+`use` / `handover`, or a plain-English sentence such as *"pass it to someone"*) and **candidate
+points** on the image, the model scores every point for how well it serves that task and ranks
+them. For each point it predicts whether the grasp is right for the task, how stable it is and how
+physically plausible it is. The three predictions are fused into a **Grasp Quality Score (GQS)**.
 
 > *Use* a mug → grab the handle. *Hand over* a mug → hold the body so the other
 > person can take the handle. Same object, same point, different answer.
+
+![GQS heatmaps](docs/figures/gqs_heatmaps.png)
+*Grasp Quality Score of every pixel (physics model, CPU run). Top row: task "use"; bottom row:
+"handover". Green parts are where the model would grasp. The knife is held by the handle for both
+tasks, which is the configured rule.*
 
 Two models are compared:
 
@@ -25,7 +31,7 @@ pip install -r requirements.txt          # CPU-only machine: install torch/torch
 python run.py --stage all --profile smoke   # ~30 s end-to-end check, no downloads
 python run.py --stage all --profile cpu     # ~25 min on a laptop CPU, learns the task well
 python run.py --stage all                   # full config: ResNet-50 (ImageNet), 60 epochs — use a GPU
-pytest                                      # 43 tests, ~1 min on CPU
+pytest                                      # 53 tests, ~1 min on CPU
 ```
 
 `--stage all` = generate dataset → train baseline → train physics → evaluate → demo.
@@ -46,13 +52,20 @@ models/
   film.py                    FiLM (identity init) + Fourier grasp-point encoder
   baseline.py                shared encoder (global + point-aligned local features) + 2 heads
   physics.py                 + physics head
+  language.py                sentence tasks: frozen text encoders + seen/unseen phrase bank
 losses/losses.py             BaselineLoss, PhysicsLoss (+ consistency / ranking / region-margin)
 train/trainer.py             training loop: freezing, warm-up, AMP, early stopping, checkpoints
 evaluate/evaluate.py         test evaluation, Baseline-vs-Physics table, plots, report.md
 inference/inference.py       GraspPredictor (score / rank candidates), demo, CLI for your own images
 tune/hyperparameter_tune.py  Optuna TPE + median pruning → tuned config file
-utils/                       config helpers, metrics, plots, logger
-tests/                       pytest suite (dataset invariants, models, losses, metrics, end-to-end)
+utils/                       config helpers, metrics, plots, logger (TensorBoard, MLflow)
+tools/
+  real_photos.py             annotated phone photos → test set (makesense.ai CSV or simple CSV)
+  make_figures.py            GQS heatmaps for the README
+notebooks/full_gpu_run.ipynb full ResNet-50 run on a free Colab / Kaggle GPU
+docs/figures/                figures used in this README
+tests/                       pytest suite (dataset invariants, models, losses, metrics, language,
+                             real-photo tool, MLflow, end-to-end)
 ```
 
 ---
@@ -71,7 +84,9 @@ The generator prints a verification report and **refuses to save a dataset that 
 * no duplicate (image, task, x, y) inputs anywhere → no train/test leakage;
 * `|corr(label, stability)| < 0.35` — the regression targets don't leak the label.
 
-`data/preview.png` shows every layout with sampled points (green = correct grasp for the task).
+`data/preview.png` shows every layout with sampled points (green = correct grasp for the task):
+
+![Dataset preview](docs/figures/dataset_preview.png)
 
 ### 2. Train
 ```bash
@@ -80,6 +95,13 @@ tensorboard --logdir runs/                        # scalars, per-task/object/reg
 ```
 Outputs per model in `checkpoints/<model>/`: `best_model.pt`, `test_metrics.json`,
 `learning_curves.png`, `history.json`, `config_used.yaml`.
+
+**Experiment tracking.** Add `--mlflow` to log every run's parameters, per-epoch metrics, test
+metrics and plots to MLflow (a local SQLite file, no account needed; `pip install mlflow`):
+```bash
+python run.py --stage train --mlflow
+mlflow ui --backend-store-uri sqlite:///mlruns.db      # compare runs at http://127.0.0.1:5000
+```
 
 ### 3. Evaluate
 ```bash
@@ -101,7 +123,12 @@ ranked = pred.rank(pil_image, [(40, 100), (110, 120), (200, 30)], task="use")
 # best-first list of dicts with keys: grasp_x, grasp_y, task, semantic_score,
 # stability_score, physics_score (physics model only), grasp_quality (%), verdict
 ```
-All candidates are scored in one batched forward pass.
+All candidates are scored in one batched forward pass. `pred.heatmap(image, task)` scores a dense
+grid (used for the figures above; `python -m tools.make_figures`).
+
+![Demo: ranked candidates on a mug](docs/figures/demo_mug.png)
+*`--stage demo` output: candidates coloured by GQS, top 3 labelled. Left: "use" → handle;
+right: "handover" → body.*
 
 ### 5. Hyperparameter tuning (optional)
 ```bash
@@ -110,6 +137,32 @@ python run.py --stage train --model physics --config outputs/tune/best_config_ph
 ```
 Each trial runs the real trainer for `trial_epochs`, reports the monitored validation metric every
 epoch and is pruned by the median rule; the best parameters are written back into a complete config.
+
+### 6. Tasks as sentences (natural-language conditioning)
+```bash
+L="--model baseline --set model.task_encoder=text --set paths.checkpoint_dir=checkpoints/lang --set paths.output_dir=outputs/lang"
+python run.py --stage train $L          # pip install sentence-transformers (downloads MiniLM, 90 MB)
+python run.py --stage eval  $L          # reports seen phrasings vs unseen paraphrases
+python -m inference.inference --checkpoint checkpoints/lang/baseline/best_model.pt \
+       --image mug.jpg --points "40,100 110,120" --task "could you hand this to my friend"
+```
+The task id embedding is replaced by a **frozen sentence encoder** (`language.encoder: sbert`,
+all-MiniLM-L6-v2 from Hugging Face; only a small projection on top is trained). Each task has two
+disjoint sets of phrasings in `config.yaml`: `seen` ones for training and `unseen` paraphrases kept
+for testing (*"slice a tomato"*, *"lend it to your neighbour"*). The evaluation reports both, plus
+accuracy per phrase. `language.encoder: hashing` swaps in a bag-of-words encoder with no
+pretraining, as the control.
+
+### 7. Your own photos
+```bash
+# photos/mug/IMG_0001.jpg, photos/knife/IMG_0007.jpg, …  + one box per part, drawn in
+# https://www.makesense.ai (labels = part names: handle, body, blade, head) → export "Single CSV file"
+python -m tools.real_photos --photos photos --annotations labels.csv --out data_real
+python run.py --stage eval --data_dir data_real --set dataset.image_root=photos
+```
+The tool samples candidates in every labelled part and on the background, labels them per task with
+the same rule as the synthetic data, and writes `data_real/preview.png` to check the boxes.
+`--split 0.6,0.2,0.2` splits by photo instead, for fine-tuning on real images.
 
 ### Configuration
 * `--profile smoke|cpu` merges a preset from `profiles:` in `config.yaml`.
@@ -157,6 +210,8 @@ image ─ ResNet ─┬─ layer4 ─ global avg-pool ─ proj ─┐
   `false` for the global-features-only ablation.
 * **FiLM** `γ = 1 + Δγ(task)`, `β(task)` with zero-initialised projections: the layer starts as the
   exact identity and learns task-specific modulation.
+* **Task input** (`model.task_encoder`): a learned embedding per task id, or (`text`) a small MLP on
+  top of a frozen sentence embedding of the task description.
 * Backbone optionally frozen for the first epochs (weights *and* BatchNorm statistics), then trained
   with a lower learning rate (`optimizer.backbone_lr_mult`).
 
@@ -219,19 +274,47 @@ What the numbers say:
   alone (0.90 vs 1.00 top-1). The stability/physics terms can lift a stable but wrong grasp
   above an uncertain correct one. Raise `inference.alpha` if task correctness must dominate.
 
-The full configuration (`python run.py --stage all`: ImageNet ResNet-50, 224 px, 10,750 samples,
-60 epochs) is meant for a GPU and was not run here.
+### Tasks given as sentences: unseen paraphrases
+
+Same CPU setup (baseline model, stratified split, 330 test samples). The test is run twice: with
+the phrasings used in training, and with paraphrases the model never saw.
+
+| Task encoder | Test accuracy, seen phrasings | Test accuracy, **unseen** paraphrases | "use" task, unseen | Top-1 grasp, unseen |
+|---|---:|---:|---:|---:|
+| Frozen sentence encoder (MiniLM) | 0.970 | **0.958** | 0.958 | 1.00 |
+| Bag of words (no pretraining) | 0.994 | 0.779 | 0.588 | 0.79 |
+
+![Paraphrase heatmaps](docs/figures/paraphrase_heatmaps.png)
+*Sentence-encoder model; every task wording in this figure was held out from training.*
+
+* Both encoders learn the training phrasings. With new wording, the bag-of-words model falls to
+  near chance on "use" (*"drive a nail into the wall"*, *"fill a cup from it"*: 0 %), because those
+  words never appeared in training. The pretrained encoder keeps 0.958.
+* The "use" column is the real test. Wording a bag-of-words model doesn't know ends up treated
+  like "handover", so its handover accuracy stays high (0.970) whatever the sentence says. Knife
+  phrases are always right, because the knife is held by the handle for both tasks.
+* The pretrained encoder's weak spot is rare words: *"saute the mushrooms"* is right only 20 % of
+  the time, while *"fry some vegetables"* is right 100 %. One cause may be that "saute" is rare
+  text for MiniLM.
+* The sentence-encoder model stopped early: its best checkpoint was epoch 4 (of 12), while the
+  bag-of-words model's was epoch 12. That may account for part of its lower accuracy on seen
+  phrasings. These are single runs (seed 42).
+
+### Not run yet
+
+The full configuration (ImageNet ResNet-50, 224 px, 10,750 samples, 60 epochs) needs a GPU and
+has not been run. [`notebooks/full_gpu_run.ipynb`](notebooks/full_gpu_run.ipynb) does the whole
+thing on a free Colab or Kaggle T4 (stratified, unseen layouts and the language experiment) and
+packs the reports into `results.zip`. A test on real phone photos (section 7 above) is also still
+to do.
 
 ---
 
-## Google Colab
-```python
-!git clone <your-repo-url> semgrasp && cd semgrasp
-!pip install -r requirements.txt
-!python run.py --stage all                                   # GPU runtime recommended
-# keep artefacts on Drive:
-# !python run.py --stage all --set paths.checkpoint_dir=/content/drive/MyDrive/semgrasp/ckpt
-```
+## GPU run (Colab / Kaggle)
+Open [`notebooks/full_gpu_run.ipynb`](notebooks/full_gpu_run.ipynb)
+([Colab link](https://colab.research.google.com/github/solitarybear/Task-Aware-Semantic-Grasp-Quality-Prediction/blob/main/notebooks/full_gpu_run.ipynb)),
+select a T4 GPU and run all cells. It clones the repo, installs the requirements, runs a smoke test,
+then the full configuration and the extra experiments, and downloads `results.zip`.
 
 ## License
 MIT — see [LICENSE](LICENSE).

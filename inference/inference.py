@@ -4,6 +4,8 @@ Inference: score / rank grasp candidates with a trained checkpoint.
     from inference.inference import GraspPredictor
     pred = GraspPredictor("checkpoints/physics/best_model.pt")
     ranked = pred.rank(pil_image, [(40, 100), (110, 120)], task="use")
+    # a model trained with model.task_encoder = text also takes any sentence:
+    ranked = pred.rank(pil_image, [(40, 100), (110, 120)], task="take a sip from it")
 
 CLI
     python run.py --stage demo --model physics                  # synthetic demo, all objects
@@ -29,6 +31,7 @@ from dataset.geometry import (OUTSIDE, object_layout, region_of, sample_point_in
                               sample_point_outside)
 from dataset.render import generate_synthetic_image
 from models import build_model
+from models.language import PhraseBank
 from train.trainer import load_checkpoint
 from utils.common import load_config, normalize_point, resolve_device, task_vocabulary
 from utils.metrics import compute_gqs, gqs_verdict
@@ -49,10 +52,22 @@ class GraspPredictor:
         self.tasks = task_vocabulary(self.cfg)
         self.device = device or resolve_device(self.cfg["project"].get("device", "auto"))
 
+        self.text_tasks = self.cfg["model"].get("task_encoder", "embedding") == "text"
+        self.phrases = PhraseBank(self.cfg) if self.text_tasks else None
         self.model = build_model(self.cfg, self.model_type, pretrained=False)
         self.model.load_state_dict(ckpt["state_dict"])
         self.model.to(self.device).eval()
         self.transform = image_transform(self.img_size)
+
+    def task_tensor(self, task, n: int) -> torch.Tensor:
+        """Model input for `task`, repeated n times: ids [n], or sentence vectors [n, D]."""
+        if not self.text_tasks:
+            return torch.full((n,), self.task_id(task), dtype=torch.long, device=self.device)
+        if not isinstance(task, str):
+            raise ValueError("This model takes the task as text, e.g. task='pass it to someone'")
+        phrase = self.phrases.canonical(task) if task in self.tasks else task
+        vec = torch.from_numpy(self.phrases.vector(phrase).copy()).to(self.device)
+        return vec.unsqueeze(0).expand(n, -1)
 
     def task_id(self, task) -> int:
         if isinstance(task, str):
@@ -72,7 +87,7 @@ class GraspPredictor:
         n = len(points)
         grasp = torch.tensor([normalize_point(x * sx, y * sy, self.img_size) for x, y in points],
                              dtype=torch.float32, device=self.device)
-        task_t = torch.full((n,), self.task_id(task), dtype=torch.long, device=self.device)
+        task_t = self.task_tensor(task, n)
         p = self.model.predict(img_t.expand(n, -1, -1, -1), task_t, grasp)
         p = {k: v.cpu().numpy() for k, v in p.items()}
         gqs = compute_gqs(p["p_cls"], p["p_stab"], p.get("p_physics"), self.inf_cfg)
@@ -91,6 +106,23 @@ class GraspPredictor:
                 "verdict": gqs_verdict(pct, th),
             })
         return results
+
+    @torch.no_grad()
+    def heatmap(self, image: Image.Image, task, step: int = 4, batch_size: int = 256,
+                key: str = "grasp_quality") -> np.ndarray:
+        """
+        Score a dense grid of grasp points (every `step` px of the model's input frame).
+        Returns an [S/step, S/step] array in [0, 1] of `key`: grasp_quality (GQS) or
+        semantic_score / stability_score / physics_score.
+        """
+        image = image.convert("RGB")
+        S = self.img_size
+        coords = np.arange(step // 2, S, step)
+        pts = [(x * image.width / S, y * image.height / S) for y in coords for x in coords]
+        vals = []
+        for i in range(0, len(pts), batch_size):
+            vals += [r[key] / 100.0 for r in self.score(image, pts[i:i + batch_size], task)]
+        return np.asarray(vals, dtype=np.float32).reshape(len(coords), len(coords))
 
     def rank(self, image: Image.Image, points, task) -> list[dict]:
         """Candidates sorted best-first by Grasp Quality Score."""
@@ -210,8 +242,11 @@ def main():
     p = argparse.ArgumentParser(description="Grasp ranking inference")
     p.add_argument("--config", default="config/config.yaml")
     p.add_argument("--model", choices=["baseline", "physics"], default="baseline")
+    p.add_argument("--checkpoint", default=None,
+                   help="checkpoint file (default: <paths.checkpoint_dir>/<model>/best_model.pt)")
     p.add_argument("--image", default=None, help="path to an RGB image (omit for synthetic demo)")
-    p.add_argument("--task", default="use")
+    p.add_argument("--task", default="use",
+                   help="task name (use / handover); text-task models also take any sentence")
     p.add_argument("--points", default=None, help='candidates as "x,y x,y …" in image pixels')
     p.add_argument("--object", default=None, help="synthetic demo: restrict to one object")
     p.add_argument("--image_index", type=int, default=0)
@@ -225,16 +260,17 @@ def main():
     if not a.points:
         p.error("--points is required with --image")
     pts = [tuple(int(float(v)) for v in s.split(",")) for s in a.points.split()]
-    ckpt = os.path.join(cfg["paths"]["checkpoint_dir"], a.model, "best_model.pt")
+    ckpt = a.checkpoint or os.path.join(cfg["paths"]["checkpoint_dir"], a.model, "best_model.pt")
     pred = GraspPredictor(ckpt, inference_cfg=cfg["inference"])
     image = Image.open(a.image).convert("RGB")
     ranked = pred.rank(image, pts, a.task)
-    _print_ranking(f"{a.image} | task = {a.task}", ranked, None)
+    _print_ranking(f"{a.image} | task = {a.task!r}", ranked, None)
 
     import matplotlib.pyplot as plt
     from utils.visualization import plot_grasp_candidates
     out = os.path.join(cfg["paths"]["output_dir"], "demo",
-                       f"{a.model}_{os.path.splitext(os.path.basename(a.image))[0]}_{a.task}.png")
+                       f"{pred.model_type}_{os.path.splitext(os.path.basename(a.image))[0]}_"
+                       f"{''.join(c if c.isalnum() else '_' for c in a.task)[:40]}.png")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     fig = plot_grasp_candidates(image, ranked, f"{a.task} — {a.model}")
     fig.savefig(out, dpi=120)

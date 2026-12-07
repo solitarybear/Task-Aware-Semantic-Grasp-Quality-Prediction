@@ -128,6 +128,12 @@ def validate_config(cfg: dict) -> None:
             raise ValueError(f"split fractions must sum to 1, got {total}")
     if cfg["model"]["backbone"] not in ("resnet18", "resnet34", "resnet50"):
         raise ValueError(f"Unsupported backbone {cfg['model']['backbone']!r}")
+    task_encoder = cfg["model"].get("task_encoder", "embedding")
+    if task_encoder not in ("embedding", "text"):
+        raise ValueError(f"model.task_encoder must be embedding | text, got {task_encoder!r}")
+    if task_encoder == "text":
+        from models.language import validate_language
+        validate_language(cfg)
     if cfg["training"].get("monitor", "val_loss") not in (
             "val_loss", "val_auroc", "val_f1", "val_accuracy"):
         raise ValueError(f"Unsupported monitor {cfg['training']['monitor']!r}")

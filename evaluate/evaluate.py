@@ -28,12 +28,14 @@ from utils.common import load_config, resolve_device, to_builtin
 from utils.metrics import (compute_classification_metrics, compute_gqs,
                            compute_object_breakdown, compute_ranking_metrics,
                            compute_region_breakdown, compute_regression_metrics,
-                           compute_task_breakdown)
+                           compute_group_accuracy, compute_task_breakdown)
 from utils.visualization import (plot_calibration_curve, plot_confusion_matrix,
                                  plot_gqs_distribution, plot_model_comparison,
                                  plot_per_object_accuracy)
 
-MODEL_LABELS = {"baseline": "Baseline", "physics": "Physics"}
+MODEL_LABELS = {"baseline": "Baseline", "physics": "Physics",
+                "baseline@seen": "Baseline/seen", "baseline@unseen": "Baseline/unseen",
+                "physics@seen": "Physics/seen", "physics@unseen": "Physics/unseen"}
 
 
 @torch.no_grad()
@@ -41,9 +43,9 @@ def collect_predictions(model, loader, device) -> dict:
     model.eval()
     keys = ("labels", "probs", "stab_t", "stab_p", "phys_t", "phys_p")
     acc = {k: [] for k in keys}
-    meta = {"tasks": [], "objects": [], "regions": [], "images": []}
+    meta = {"tasks": [], "objects": [], "regions": [], "images": [], "phrases": []}
     for batch in loader:
-        out = model(batch["image"].to(device), batch["task_id"].to(device),
+        out = model(batch["image"].to(device), batch["task"].to(device),
                     batch["grasp_point"].to(device))
         acc["labels"].append(batch["label"].numpy())
         acc["stab_t"].append(batch["stability"].numpy())
@@ -56,6 +58,7 @@ def collect_predictions(model, loader, device) -> dict:
         meta["objects"] += list(batch["object_name"])
         meta["regions"] += list(batch["region"])
         meta["images"] += list(batch["image_name"])
+        meta["phrases"] += list(batch["phrase"])
     res = {k: (np.concatenate(v) if v else None) for k, v in acc.items()}
     res.update(meta)
     return res
@@ -75,29 +78,42 @@ def compute_all_metrics(pred: dict, inf_cfg: dict) -> dict:
         "task": compute_task_breakdown(labels, probs, pred["tasks"]),
         "obj": compute_object_breakdown(labels, probs, pred["objects"]),
         "region": compute_region_breakdown(labels, probs, pred["regions"]),
+        "phrase": ({} if pred["phrases"] == pred["tasks"] else
+                   compute_group_accuracy(labels, probs, pred["phrases"], "phrase_acc_")),
     }
     out["gqs"] = gqs
     return out
 
 
-def evaluate_checkpoint(ckpt_path: str, cfg: dict, data_dir: str, device,
-                        split: str = "test") -> dict:
-    ckpt = load_checkpoint(ckpt_path)
-    model_type = ckpt.get("model_type") or ("physics" if "physics" in ckpt_path else "baseline")
+def checkpoint_eval_config(ckpt: dict, cfg: dict) -> dict:
+    """
+    Architecture, image size and language settings come from the checkpoint (they must match
+    what the network was trained with); data, paths and inference settings from `cfg`.
+    """
     train_cfg = ckpt["config"]
-    # Architecture comes from the checkpoint; data/inference settings from the current config,
-    # except image_size, which must match what the network was trained on.
     eval_cfg = json.loads(json.dumps(cfg))
     eval_cfg["model"] = train_cfg["model"]
     eval_cfg["dataset"]["image_size"] = train_cfg["dataset"]["image_size"]
+    if "language" in train_cfg:
+        eval_cfg["language"] = train_cfg["language"]
+    return eval_cfg
+
+
+def evaluate_checkpoint(ckpt_path: str, cfg: dict, data_dir: str, device,
+                        split: str = "test", phrase_set: str | None = None) -> dict:
+    ckpt = load_checkpoint(ckpt_path)
+    model_type = ckpt.get("model_type") or ("physics" if "physics" in ckpt_path else "baseline")
+    eval_cfg = checkpoint_eval_config(ckpt, cfg)
     model = build_model(eval_cfg, model_type, pretrained=False)
     model.load_state_dict(ckpt["state_dict"])
     model.to(device)
 
-    loader = build_dataloaders(eval_cfg, data_dir, splits=(split,), verbose=False)[split]
+    loader = build_dataloaders(eval_cfg, data_dir, splits=(split,), verbose=False,
+                               phrase_set=phrase_set)[split]
     pred = collect_predictions(model, loader, device)
     metrics = compute_all_metrics(pred, cfg["inference"])
-    return {"model_type": model_type, "epoch": ckpt.get("epoch"), "pred": pred, **metrics}
+    return {"model_type": model_type, "epoch": ckpt.get("epoch"), "pred": pred,
+            "phrase_set": phrase_set, **metrics}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -135,26 +151,31 @@ def summary_table(results: dict) -> list[tuple]:
 
 def print_comparison_table(results: dict) -> str:
     names = [MODEL_LABELS.get(m, m) for m in results]
-    lines = ["", "=" * (30 + 14 * len(names) + 10),
-             f"  {'Metric':<26}" + "".join(f"{n:>14}" for n in names)
-             + ("     Δ(P−B)" if len(names) == 2 else ""),
-             "=" * (30 + 14 * len(names) + 10)]
+    cw = max(14, max(len(n) for n in names) + 2)          # column width
+    rule = "=" * (30 + cw * len(names) + 14)
+    lines = ["", rule,
+             f"  {'Metric':<26}" + "".join(f"{n:>{cw}}" for n in names)
+             + (("     Δ(P−B)" if names == ["Baseline", "Physics"] else "   Δ(2nd−1st)")
+                if len(names) == 2 else ""),
+             rule]
     for label, vals, higher in summary_table(results):
-        line = f"  {label:<26}" + "".join(f"{v:>14.4f}" for v in vals)
+        line = f"  {label:<26}" + "".join(f"{v:>{cw}.4f}" for v in vals)
         if len(vals) == 2 and vals[0] == vals[0] and vals[1] == vals[1]:
             d = vals[1] - vals[0]
             better = (d > 0) == higher if abs(d) > 1e-9 else None
             mark = "" if better is None else (" ✓" if better else " ✗")
             line += f"   {d:+.4f}{mark}"
         lines.append(line)
-    lines.append("=" * (30 + 14 * len(names) + 10))
+    lines.append(rule)
     for title, group in (("Per-task accuracy", "task"), ("Per-object accuracy", "obj"),
-                         ("Per-region accuracy", "region")):
+                         ("Per-region accuracy", "region"), ("Per-phrase accuracy", "phrase")):
+        keys = sorted(set().union(*[results[m].get(group, {}).keys() for m in results]))
+        if not keys:
+            continue
         lines.append(f"\n── {title} ──")
-        keys = sorted(set().union(*[results[m][group].keys() for m in results]))
         for k in keys:
             lines.append(f"  {k.split('_acc_')[-1]:<20}" + "".join(
-                f"  {MODEL_LABELS.get(m, m)}: {results[m][group].get(k, float('nan')):.4f}"
+                f"  {MODEL_LABELS.get(m, m)}: {results[m].get(group, {}).get(k, float('nan')):.4f}"
                 for m in results))
     text = "\n".join(lines)
     print(text)
@@ -175,7 +196,7 @@ def save_plots(results: dict, out_dir: str, thresholds: dict | None = None) -> N
                                               thresholds),
         }
         for tag, fig in figs.items():
-            fig.savefig(os.path.join(out_dir, f"{m}_{tag}.png"), dpi=130)
+            fig.savefig(os.path.join(out_dir, f"{m.replace('@', '_')}_{tag}.png"), dpi=130)
             plt.close(fig)
 
     if len(results) >= 1:
@@ -215,8 +236,16 @@ def run_evaluation(cfg: dict | str = "config/config.yaml", data_dir: str | None 
         if not os.path.exists(ckpt_path):
             print(f"No checkpoint for {m} at {ckpt_path} — skipping (train it first).")
             continue
-        print(f"Evaluating {m} on {split} …")
-        results[m] = evaluate_checkpoint(ckpt_path, cfg, data_dir, device, split)
+        text_tasks = load_checkpoint(ckpt_path)["config"]["model"].get("task_encoder") == "text"
+        if not text_tasks:
+            print(f"Evaluating {m} on {split} …")
+            results[m] = evaluate_checkpoint(ckpt_path, cfg, data_dir, device, split)
+            continue
+        # Text tasks: once with the training phrasings, once with held-out paraphrases.
+        for phrase_set in ("seen", "unseen"):
+            print(f"Evaluating {m} on {split} with {phrase_set} task phrasings …")
+            results[f"{m}@{phrase_set}"] = evaluate_checkpoint(ckpt_path, cfg, data_dir, device,
+                                                               split, phrase_set)
 
     if not results:
         print("Nothing to evaluate.")
@@ -239,7 +268,7 @@ if __name__ == "__main__":
     p.add_argument("--config", default="config/config.yaml")
     p.add_argument("--profile", default=None)
     p.add_argument("--data_dir", default=None)
-    p.add_argument("--split", default="test", choices=["val", "test"])
+    p.add_argument("--split", default="test", choices=["train", "val", "test"])
     p.add_argument("--set", dest="overrides", action="append", default=[])
     a = p.parse_args()
     run_evaluation(load_config(a.config, a.profile, a.overrides), a.data_dir, split=a.split)

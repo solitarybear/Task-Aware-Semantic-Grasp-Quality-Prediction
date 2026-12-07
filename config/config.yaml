@@ -171,9 +171,71 @@ model:
   point_fourier_freqs: 6        # Fourier features of (x, y)
   point_embed_dim: 64
   task_embed_dim: 64
+  task_encoder: "embedding"     # embedding: learned vector per task id
+                                # text: task given as a sentence, frozen text encoder (`language:`)
   trunk_dims: [512, 128]
   dropout: 0.3
   physics_head_dim: 64
+
+# ── Natural-language task conditioning (model.task_encoder: text) ──
+# The task reaches the model as a sentence. `seen` phrasings are used for
+# training/validation; `unseen` paraphrases are held out for testing, so the
+# test measures whether the model understands wording it was never trained on.
+# `{object}` is replaced by the object name.
+language:
+  encoder: "sbert"              # sbert (pretrained sentence encoder) | hashing (bag of words, no download)
+  sbert_model: "sentence-transformers/all-MiniLM-L6-v2"
+  hashing_dim: 256
+  eval_phrases: "unseen"        # phrase set used for the test split: seen | unseen
+  phrases:
+    use:
+      seen:
+        - "use it"
+        - "I want to use the {object}"
+        - "pick it up and use it"
+        - "grab it so you can use it yourself"
+        - "hold it the way you would to work with it"
+        - "get ready to work with the {object}"
+      unseen:
+        - "I am going to put this to work"
+        - "operate it yourself"
+        - "you need it for the job at hand"
+        - "time to do the chore with this"
+    handover:
+      seen:
+        - "hand it over"
+        - "pass it to someone"
+        - "give it to another person"
+        - "hand the {object} to a friend"
+        - "pass me the {object}"
+        - "give it to the person next to you"
+      unseen:
+        - "could you offer this to my colleague"
+        - "deliver it into somebody else's hands"
+        - "lend it to your neighbour"
+        - "let the visitor take it from you"
+  object_phrases:               # task wording that only makes sense for one object
+    mug:
+      use:      {seen: ["pour coffee from the mug", "pour from it"],
+                 unseen: ["serve some tea with it", "fill a cup from it"]}
+    knife:
+      use:      {seen: ["cut bread with the knife", "cut with it"],
+                 unseen: ["slice a tomato", "chop the onions"]}
+    glass:
+      use:      {seen: ["drink water from the glass", "drink from it"],
+                 unseen: ["take a sip", "have some juice"]}
+    hammer:
+      use:      {seen: ["hit a nail with the hammer", "hit with it"],
+                 unseen: ["drive a nail into the wall", "knock the peg in"]}
+    pan:
+      use:      {seen: ["cook an egg in the pan", "cook with it"],
+                 unseen: ["fry some vegetables", "saute the mushrooms"]}
+
+# ── Experiment tracking ──
+tracking:
+  mlflow: false                 # true (or run.py --mlflow): log params, metrics and artefacts to MLflow
+  mlflow_uri: "sqlite:///mlruns.db"   # local database; browse with: mlflow ui --backend-store-uri sqlite:///mlruns.db
+  experiment: "semgrasp"
 
 inference:
   alpha: 0.60                   # GQS semantic weight

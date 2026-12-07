@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from dataset.geometry import affine_layout, compute_targets, fit_transform
 from dataset.render import generate_synthetic_image  # re-exported for convenience
+from models.language import PhraseBank, uses_text
 from utils.common import normalize_point
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
@@ -56,6 +57,9 @@ class GraspDataset(Dataset):
         image        [3, S, S]  ImageNet-normalised
         grasp_point  [2]        in [-1, 1] (pixel-centre convention)
         task_id      long
+        task         model input for the task: = task_id, or a [D] sentence embedding
+                     when model.task_encoder = text (see models/language.py)
+        phrase       the task sentence (the task name in id mode)
         label        float {0, 1}       — task-semantic correctness
         stability    float [0, 1]       — task-independent stability target
         physics      float [0, 1]       — physical plausibility target
@@ -63,7 +67,8 @@ class GraspDataset(Dataset):
     """
 
     def __init__(self, source, cfg: dict, split: str = "train",
-                 augment: Optional[bool] = None):
+                 augment: Optional[bool] = None, phrase_set: Optional[str] = None,
+                 phrase_bank: Optional[PhraseBank] = None):
         self.cfg = cfg
         self.ds_cfg = cfg["dataset"]
         self.split = split
@@ -74,6 +79,15 @@ class GraspDataset(Dataset):
         self.aug_cfg = aug_cfg
         self.augment = (split == "train" and aug_cfg.get("enabled", True)) \
             if augment is None else augment
+
+        # Text tasks: training samples a random `seen` phrasing every time (augmentation);
+        # val uses `seen` and test `language.eval_phrases`, picked deterministically.
+        self.phrases = None
+        if uses_text(cfg):
+            self.phrases = phrase_bank or PhraseBank(cfg)
+            self.phrase_set = phrase_set or (
+                "seen" if split in ("train", "val")
+                else cfg["language"].get("eval_phrases", "unseen"))
 
         self.image_root = self.ds_cfg.get("image_root")
         self.normalize = T.Normalize(IMAGENET_MEAN, IMAGENET_STD)
@@ -95,6 +109,10 @@ class GraspDataset(Dataset):
         if not self.records:
             raise ValueError(f"Split {self.split!r} is empty.")
         rec = self.records[0]
+        if rec.get("source") == "real" and self._real_image_path(rec) is None:
+            raise ValueError(
+                f"Records come from real photos but {rec['image']!r} was not found — set "
+                f"dataset.image_root to the photo folder (--set dataset.image_root=photos).")
         if "regions" not in rec and self._real_image_path(rec) is None:
             raise ValueError(
                 "Records have no per-image `regions` and no real image was found. "
@@ -141,11 +159,20 @@ class GraspDataset(Dataset):
 
         img_t = self.normalize(self.to_tensor(img))
         gx, gy = normalize_point(x, y, S)
+        task_id = torch.tensor(int(rec["task_id"]), dtype=torch.long)
+        if self.phrases is not None:
+            phrase = self.phrases.pick(rec["object_name"], rec["task_name"], self.phrase_set,
+                                       index=None if self.augment else idx, rng=random)
+            task = torch.from_numpy(self.phrases.vector(phrase).copy())
+        else:
+            phrase, task = rec["task_name"], task_id
 
         return {
             "image":       img_t,
             "grasp_point": torch.tensor([gx, gy], dtype=torch.float32),
-            "task_id":     torch.tensor(int(rec["task_id"]), dtype=torch.long),
+            "task_id":     task_id,
+            "task":        task,
+            "phrase":      phrase,
             "label":       torch.tensor(float(rec["label"]), dtype=torch.float32),
             "stability":   torch.tensor(stab, dtype=torch.float32),
             "physics":     torch.tensor(phys, dtype=torch.float32),
@@ -176,15 +203,18 @@ def _worker_init_fn(worker_id: int):
 
 
 def build_dataloaders(cfg: dict, data_dir: Optional[str] = None,
-                      splits=("train", "val", "test"), verbose: bool = True) -> dict:
-    """Returns {split: DataLoader}."""
+                      splits=("train", "val", "test"), verbose: bool = True,
+                      phrase_set: Optional[str] = None) -> dict:
+    """Returns {split: DataLoader}. `phrase_set` (text tasks) overrides the per-split default."""
     data_dir = data_dir or cfg["paths"]["data_dir"]
     train_cfg = cfg["training"]
     use_cuda = torch.cuda.is_available() and str(cfg["project"].get("device", "auto")) != "cpu"
 
+    bank = PhraseBank(cfg) if uses_text(cfg) else None  # encode every phrase once
     loaders = {}
     for split in splits:
-        ds = GraspDataset(os.path.join(data_dir, f"{split}.json"), cfg, split)
+        ds = GraspDataset(os.path.join(data_dir, f"{split}.json"), cfg, split,
+                          phrase_set=phrase_set, phrase_bank=bank)
         g = torch.Generator()
         g.manual_seed(int(cfg["project"]["seed"]))
         nw = int(train_cfg.get("num_workers", 0))

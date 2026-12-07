@@ -20,3 +20,16 @@ venv/
 
 # Private planning notes
 FUTURE_PLANS.md
+
+# Experiment tracking (MLflow)
+mlruns/
+mlruns.db
+mlartifacts/
+
+# Your own photos / derived datasets (real_photos tool, notebook runs)
+photos/
+data_*/
+checkpoints_*/
+outputs_*/
+results/
+results.zip

@@ -10,3 +10,6 @@ tensorboard>=2.14.0   # optional — training logs to text/JSON without it
 optuna>=3.4.0         # only needed for --stage tune
 tqdm>=4.65.0          # only needed with training.progress_bar: true
 pytest>=7.0           # tests
+# Optional extras (not needed for the default pipeline or the tests):
+# sentence-transformers>=3.0   # model.task_encoder=text with language.encoder=sbert
+# mlflow>=2.10                 # --mlflow experiment tracking

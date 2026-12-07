@@ -18,7 +18,7 @@ import torch.nn as nn
 from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau, StepLR
 
 from utils.common import resolve_device, to_builtin
-from utils.logger import TrainingLogger
+from utils.logger import TrainingLogger, flatten_config
 from utils.metrics import (compute_classification_metrics, compute_gqs,
                            compute_object_breakdown, compute_ranking_metrics,
                            compute_region_breakdown, compute_regression_metrics,
@@ -171,7 +171,9 @@ class Trainer:
                                         mode=self.monitor_mode)
 
         self.logger = TrainingLogger(cfg["paths"]["runs_dir"], model_name,
-                                     use_tensorboard=use_tensorboard, console=console)
+                                     use_tensorboard=use_tensorboard, console=console,
+                                     tracking=cfg.get("tracking"))
+        self.logger.log_params({"model_type": self.model_type, **flatten_config(cfg)})
         self.ckpt_dir = os.path.join(cfg["paths"]["checkpoint_dir"], model_name)
         if save_checkpoints:
             os.makedirs(self.ckpt_dir, exist_ok=True)
@@ -199,10 +201,10 @@ class Trainer:
 
     def _forward_and_loss(self, batch: dict, apply_physics: bool = True):
         image = batch["image"].to(self.device, non_blocking=True)
-        task_id = batch["task_id"].to(self.device, non_blocking=True)
+        task = batch["task"].to(self.device, non_blocking=True)
         grasp_point = batch["grasp_point"].to(self.device, non_blocking=True)
         with torch.autocast(device_type="cuda", enabled=self.use_amp):
-            outputs = self.model(image, task_id, grasp_point)
+            outputs = self.model(image, task, grasp_point)
         loss, breakdown = self.loss_fn(outputs, self._targets(batch), apply_physics)
         return loss, breakdown, outputs
 
@@ -368,9 +370,14 @@ class Trainer:
             test = None
             if evaluate_test and "test" in self.loaders:
                 test = self.evaluate("test")
+                self.logger.log_scalars("test", test, self.best_epoch)
                 if self.save_checkpoints:
-                    with open(os.path.join(self.ckpt_dir, "test_metrics.json"), "w") as f:
+                    path = os.path.join(self.ckpt_dir, "test_metrics.json")
+                    with open(path, "w") as f:
                         json.dump(to_builtin(test), f, indent=2)
+                    self.logger.log_artifact(path)
+            self.logger.log_scalars("best", {self.monitor: self.best_score,
+                                             "epoch": self.best_epoch}, self.best_epoch)
             return {"best_epoch": self.best_epoch, "best_score": self.best_score,
                     "monitor": self.monitor, "test": test}
         finally:
@@ -414,6 +421,7 @@ class Trainer:
         import matplotlib.pyplot as plt
         fig = plot_loss_curves(self.logger.history, self.model_name)
         fig.savefig(os.path.join(self.logger.run_dir, "learning_curves.png"), dpi=120)
+        self.logger.log_artifact(os.path.join(self.logger.run_dir, "learning_curves.png"))
         if self.save_checkpoints:
             fig.savefig(os.path.join(self.ckpt_dir, "learning_curves.png"), dpi=120)
             with open(os.path.join(self.ckpt_dir, "history.json"), "w") as f:

@@ -13,6 +13,7 @@ Common options
     --set key.sub=value        override any config value (repeatable)
     --epochs N / --device cpu  shortcuts for the most common overrides
     --data_dir DIR             dataset location (default: paths.data_dir)
+    --mlflow                   log every training run to MLflow (tracking: in config.yaml)
 """
 
 from __future__ import annotations
@@ -84,6 +85,8 @@ def parse_args(argv=None):
     p.add_argument("--trials", type=int, default=None, help="Optuna trials (tune stage)")
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--device", default=None, help="auto | cuda | mps | cpu")
+    p.add_argument("--mlflow", action="store_true",
+                   help="log runs to MLflow (browse: mlflow ui --backend-store-uri sqlite:///mlruns.db)")
     p.add_argument("--set", dest="overrides", action="append", default=[],
                    metavar="KEY=VALUE", help="override a config value, e.g. training.lr=3e-4")
     return p.parse_args(argv)
@@ -98,6 +101,8 @@ def main(argv=None):
         overrides.append(f"project.device={args.device}")
     if args.trials is not None:
         overrides.append(f"hyperparameter_tune.n_trials={args.trials}")
+    if args.mlflow:
+        overrides.append("tracking.mlflow=true")
     cfg = load_config(args.config, args.profile, overrides)
     args.data_dir = args.data_dir or cfg["paths"]["data_dir"]
     set_seed(cfg["project"]["seed"])

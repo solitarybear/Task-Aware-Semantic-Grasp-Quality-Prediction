@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torchvision import models as tvm
 
 from models.film import FiLM, GraspPointEncoder
+from models.language import text_dim
 from utils.common import num_tasks as count_tasks
 
 _RESNETS = {
@@ -69,9 +70,16 @@ class SharedBackbone(nn.Module):
             self.local_proj = nn.Sequential(nn.Linear(c3 + c4, vd), nn.LayerNorm(vd), nn.ReLU())
             visual_dim += vd
 
-        # Task conditioning
-        self.task_embedding = nn.Embedding(count_tasks(cfg), int(m["task_embed_dim"]))
-        self.film = FiLM(int(m["task_embed_dim"]), visual_dim)
+        # Task conditioning: a learned vector per task id, or a projection of a
+        # frozen sentence embedding (model.task_encoder = text, see models/language.py)
+        ted = int(m["task_embed_dim"])
+        self.text_tasks = m.get("task_encoder", "embedding") == "text"
+        if self.text_tasks:
+            self.task_embedding = nn.Sequential(nn.Linear(text_dim(cfg), ted), nn.ReLU(),
+                                                nn.Linear(ted, ted))
+        else:
+            self.task_embedding = nn.Embedding(count_tasks(cfg), ted)
+        self.film = FiLM(ted, visual_dim)
 
         # Grasp point
         pd = int(m.get("point_embed_dim", 64))
@@ -122,10 +130,11 @@ class SharedBackbone(nn.Module):
 
     # ── forward ──────────────────────────────────────────────────────────────
 
-    def forward(self, image: torch.Tensor, task_id: torch.Tensor,
+    def forward(self, image: torch.Tensor, task: torch.Tensor,
                 grasp_point: torch.Tensor) -> torch.Tensor:
         """
-        image [B, 3, S, S], task_id [B] long, grasp_point [B, 2] in [-1, 1]
+        image [B, 3, S, S], grasp_point [B, 2] in [-1, 1],
+        task  [B] long task ids, or [B, D] sentence embeddings (task_encoder = text)
         → z [B, out_dim]
         """
         f3 = self.layer3(self.stem(image))
@@ -139,7 +148,7 @@ class SharedBackbone(nn.Module):
                                align_corners=False).flatten(1)
             visual = torch.cat([visual, self.local_proj(torch.cat([l3, l4], dim=1))], dim=1)
 
-        visual = self.film(visual, self.task_embedding(task_id))
+        visual = self.film(visual, self.task_embedding(task))
         fused = torch.cat([visual, self.grasp_encoder(grasp_point)], dim=1)
         return self.trunk(fused)
 
@@ -179,19 +188,19 @@ class GraspQualityNet(nn.Module):
     def backbone_parameters(self):
         return self.encoder.backbone_parameters()
 
-    def forward(self, image, task_id, grasp_point) -> dict:
-        """Returns raw (pre-sigmoid) outputs, each [B, 1]."""
-        z = self.encoder(image, task_id, grasp_point)
+    def forward(self, image, task, grasp_point) -> dict:
+        """Returns raw (pre-sigmoid) outputs, each [B, 1]. `task`: ids [B] or vectors [B, D]."""
+        z = self.encoder(image, task, grasp_point)
         out = {"logit_cls": self.cls_head(z), "pred_stab": self.reg_head(z)}
         if self.has_physics:
             out["pred_physics"] = self.physics_head(z)
         return out
 
     @torch.no_grad()
-    def predict(self, image, task_id, grasp_point) -> dict:
+    def predict(self, image, task, grasp_point) -> dict:
         """Probabilities in [0, 1], each [B]. Puts the model in eval mode."""
         self.eval()
-        out = self(image, task_id, grasp_point)
+        out = self(image, task, grasp_point)
         res = {"p_cls": torch.sigmoid(out["logit_cls"]).view(-1),
                "p_stab": torch.sigmoid(out["pred_stab"]).view(-1)}
         if "pred_physics" in out:
