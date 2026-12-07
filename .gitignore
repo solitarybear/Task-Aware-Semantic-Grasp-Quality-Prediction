@@ -17,3 +17,6 @@ venv/
 
 # Colab / Jupyter
 .ipynb_checkpoints/
+
+# Private planning notes
+FUTURE_PLANS.md
