@@ -1,348 +1,453 @@
 """
-Generic trainer — handles train loop, val loop, early stopping,
-backbone unfreezing, LR scheduling, checkpointing, TensorBoard logging.
-Works for both baseline and physics models via duck-typed forward/loss calls.
+Generic trainer for both models: train / val loops, backbone freezing,
+physics-loss gating, LR warm-up + scheduling, mixed precision, early stopping,
+best-checkpointing, TensorBoard logging and final test evaluation.
 """
 
+from __future__ import annotations
+
+import json
+import math
 import os
 import time
-import copy
+from typing import Callable, Optional
 
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.optim.lr_scheduler import CosineAnnealingLR, StepLR, ReduceLROnPlateau
+from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau, StepLR
 
-from utils.metrics import (
-    compute_classification_metrics,
-    compute_regression_metrics,
-    compute_task_breakdown,
-    compute_object_breakdown
-)
-from utils.visualization import (
-    plot_confusion_matrix,
-    plot_gqs_distribution,
-    plot_calibration_curve,
-    plot_per_object_accuracy
-)
+from utils.common import resolve_device, to_builtin
 from utils.logger import TrainingLogger
+from utils.metrics import (compute_classification_metrics, compute_gqs,
+                           compute_object_breakdown, compute_ranking_metrics,
+                           compute_region_breakdown, compute_regression_metrics,
+                           compute_task_breakdown)
+from utils.visualization import (plot_calibration_curve, plot_confusion_matrix,
+                                 plot_gqs_distribution, plot_loss_curves,
+                                 plot_per_object_accuracy)
 
 
-def build_optimizer(model: nn.Module, cfg: dict):
-    opt_cfg = cfg["optimizer"]
-    if opt_cfg["name"] == "adamw":
-        return torch.optim.AdamW(
-            model.parameters(),
-            lr=opt_cfg["lr"],
-            weight_decay=opt_cfg["weight_decay"]
-        )
-    elif opt_cfg["name"] == "adam":
-        return torch.optim.Adam(
-            model.parameters(),
-            lr=opt_cfg["lr"],
-            weight_decay=opt_cfg["weight_decay"]
-        )
-    raise ValueError(f"Unknown optimizer: {opt_cfg['name']}")
+# ─────────────────────────────────────────────────────────────────────────────
+# Optimiser / scheduler
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_optimizer(model: nn.Module, cfg: dict) -> torch.optim.Optimizer:
+    """Two parameter groups: backbone (lr × backbone_lr_mult) and everything else."""
+    opt = cfg["optimizer"]
+    lr, wd = float(opt["lr"]), float(opt["weight_decay"])
+    mult = float(opt.get("backbone_lr_mult", 1.0))
+
+    backbone_ids = set()
+    backbone = []
+    if hasattr(model, "backbone_parameters"):
+        backbone = list(model.backbone_parameters())
+        backbone_ids = {id(p) for p in backbone}
+    rest = [p for p in model.parameters() if id(p) not in backbone_ids]
+    groups = [{"params": rest, "lr": lr, "name": "heads"}]
+    if backbone:
+        groups.append({"params": backbone, "lr": lr * mult, "name": "backbone"})
+
+    name = opt["name"].lower()
+    if name == "adamw":
+        return torch.optim.AdamW(groups, lr=lr, weight_decay=wd)
+    if name == "adam":
+        return torch.optim.Adam(groups, lr=lr, weight_decay=wd)
+    if name == "sgd":
+        return torch.optim.SGD(groups, lr=lr, weight_decay=wd, momentum=0.9, nesterov=True)
+    raise ValueError(f"Unknown optimizer: {opt['name']}")
 
 
-def build_scheduler(optimizer, cfg: dict):
-    sched_cfg = cfg["scheduler"]
-    name = sched_cfg["name"]
-    if name == "cosine":
-        return CosineAnnealingLR(
-            optimizer,
-            T_max=sched_cfg["T_max"],
-            eta_min=sched_cfg["eta_min"]
-        )
-    elif name == "step":
-        return StepLR(optimizer, step_size=sched_cfg.get("step_size", 20),
-                      gamma=sched_cfg.get("gamma", 0.5))
-    elif name == "plateau":
-        return ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
-    raise ValueError(f"Unknown scheduler: {name}")
+def build_scheduler(optimizer, cfg: dict, mode: str = "min"):
+    """Per-epoch scheduler with optional linear warm-up (cosine / step / plateau / none)."""
+    s = cfg["scheduler"]
+    name = (s.get("name") or "none").lower()
+    epochs = int(cfg["training"]["epochs"])
+    warmup = int(cfg["training"].get("warmup_epochs", 0))
+
+    if name == "plateau":
+        return ReduceLROnPlateau(optimizer, mode=mode, patience=3, factor=0.5)
+    if name == "step":
+        return StepLR(optimizer, step_size=int(s.get("step_size", 20)),
+                      gamma=float(s.get("gamma", 0.5)))
+
+    base_lr = float(cfg["optimizer"]["lr"])
+    eta_ratio = float(s.get("eta_min", 0.0)) / base_lr if base_lr > 0 else 0.0
+    t_max = s.get("T_max") or max(epochs - warmup, 1)
+
+    def factor(i: int) -> float:  # i = epochs completed so far
+        if i < warmup:
+            return (i + 1) / (warmup + 1)
+        if name != "cosine":
+            return 1.0
+        t = min((i - warmup) / t_max, 1.0)
+        return eta_ratio + (1.0 - eta_ratio) * 0.5 * (1.0 + math.cos(math.pi * t))
+
+    if name not in ("cosine", "none"):
+        raise ValueError(f"Unknown scheduler: {name}")
+    return LambdaLR(optimizer, factor)
 
 
 class EarlyStopping:
-    def __init__(self, patience: int = 10, min_delta: float = 1e-4):
-        self.patience   = patience
-        self.min_delta  = min_delta
-        self.counter    = 0
-        self.best_score = None
+    def __init__(self, patience: int = 10, min_delta: float = 1e-4, mode: str = "min"):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.mode = mode
+        self.counter = 0
+        self.best = None
         self.should_stop = False
 
-    def step(self, val_loss: float) -> bool:
-        score = -val_loss
-        if self.best_score is None:
-            self.best_score = score
-        elif score < self.best_score + self.min_delta:
+    def improved(self, value: float) -> bool:
+        if value is None or value != value:  # NaN never improves
+            return False
+        if self.best is None:
+            return True
+        if self.mode == "min":
+            return value < self.best - self.min_delta
+        return value > self.best + self.min_delta
+
+    def step(self, value: float) -> bool:
+        if self.improved(value):
+            self.best = value
+            self.counter = 0
+        else:
             self.counter += 1
             if self.counter >= self.patience:
                 self.should_stop = True
-        else:
-            self.best_score = score
-            self.counter = 0
         return self.should_stop
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Trainer
+# ─────────────────────────────────────────────────────────────────────────────
 
 class Trainer:
     """
     Args:
-        model      : ResNetFiLM or ResNetFiLMPhysics
-        loss_fn    : BaselineLoss or PhysicsLoss
-        loaders    : dict with "train", "val", "test" DataLoaders
-        cfg        : full config dict
-        model_name : "baseline" or "physics"
-        is_physics : bool — controls physics loss gating
+        model        : ResNetFiLM or ResNetFiLMPhysics
+        loss_fn      : BaselineLoss or PhysicsLoss
+        loaders      : {"train", "val", ["test"]} DataLoaders
+        cfg          : full config
+        model_name   : run / checkpoint name (e.g. "baseline")
+        is_physics   : physics model? (defaults to model.has_physics)
+        save_checkpoints / use_tensorboard / console : switches used by tuning & tests
     """
 
-    def __init__(self, model, loss_fn, loaders: dict, cfg: dict,
-                 model_name: str, is_physics: bool = False):
-
-        self.model      = model
-        self.loss_fn    = loss_fn
-        self.loaders    = loaders
-        self.cfg        = cfg
+    def __init__(self, model, loss_fn, loaders: dict, cfg: dict, model_name: str,
+                 is_physics: Optional[bool] = None, save_checkpoints: bool = True,
+                 use_tensorboard: bool = True, console: bool = True):
+        self.model = model
+        self.loss_fn = loss_fn
+        self.loaders = loaders
+        self.cfg = cfg
         self.model_name = model_name
-        self.is_physics = is_physics
+        self.is_physics = bool(getattr(model, "has_physics", False)) if is_physics is None \
+            else is_physics
+        self.model_type = "physics" if self.is_physics else "baseline"
+        self.save_checkpoints = save_checkpoints
 
-        train_cfg = cfg["training"]
-        self.epochs          = train_cfg["epochs"]
-        self.grad_clip       = train_cfg["grad_clip"]
-        self.freeze_epochs   = train_cfg["freeze_backbone_epochs"]
-        self.physics_warmup  = train_cfg["physics_warmup_epochs"]
-        self.inf_cfg         = cfg["inference"]
+        tr = cfg["training"]
+        self.epochs = int(tr["epochs"])
+        self.grad_clip = float(tr.get("grad_clip", 0) or 0)
+        self.freeze_epochs = int(cfg["model"].get("freeze_backbone_epochs", 0))
+        self.physics_warmup = int(tr.get("physics_warmup_epochs", 0))
+        self.monitor = tr.get("monitor", "val_loss")
+        self.monitor_mode = "min" if self.monitor == "val_loss" else "max"
+        self.figures_every = int(tr.get("log_figures_every", 0) or 0)
+        self.progress = bool(tr.get("progress_bar", False))
+        self.inf_cfg = cfg["inference"]
 
-        self.device = torch.device(
-            cfg["project"]["device"]
-            if torch.cuda.is_available() else "cpu"
-        )
+        self.device = resolve_device(cfg["project"].get("device", "auto"))
         self.model.to(self.device)
+        self.use_amp = bool(tr.get("amp", False)) and self.device.type == "cuda"
+        self.scaler = None
+        if self.use_amp:
+            self.scaler = (torch.amp.GradScaler("cuda") if hasattr(torch, "amp")
+                           and hasattr(torch.amp, "GradScaler") else torch.cuda.amp.GradScaler())
 
-        self.optimizer  = build_optimizer(model, cfg)
-        self.scheduler  = build_scheduler(self.optimizer, cfg)
-        self.early_stop = EarlyStopping(patience=train_cfg["early_stopping_patience"])
+        self.optimizer = build_optimizer(model, cfg)
+        self.scheduler = build_scheduler(self.optimizer, cfg, self.monitor_mode)
+        self.early_stop = EarlyStopping(int(tr["early_stopping_patience"]),
+                                        mode=self.monitor_mode)
 
-        self.logger = TrainingLogger(log_dir="runs/", model_name=model_name)
-        self.ckpt_dir = os.path.join("checkpoints", model_name)
-        os.makedirs(self.ckpt_dir, exist_ok=True)
+        self.logger = TrainingLogger(cfg["paths"]["runs_dir"], model_name,
+                                     use_tensorboard=use_tensorboard, console=console)
+        self.ckpt_dir = os.path.join(cfg["paths"]["checkpoint_dir"], model_name)
+        if save_checkpoints:
+            os.makedirs(self.ckpt_dir, exist_ok=True)
 
-        self.best_val_loss = float("inf")
-        self.best_state    = None
+        self.best_score: Optional[float] = None
+        self.best_epoch = 0
+        self.best_state = None
 
-        self.logger.info(f"Model: {model_name} | Params: {model.count_parameters():,}")
-        self.logger.info(f"Device: {self.device}")
+        self.logger.info(f"Model: {model_name} ({self.model_type}) | "
+                         f"params: {model.count_parameters(False):,} total")
+        self.logger.info(f"Device: {self.device} | AMP: {self.use_amp} | monitor: {self.monitor}")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Forward pass helpers (duck-typed for both models)
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── helpers ──────────────────────────────────────────────────────────────
+
+    def physics_active(self, epoch: int) -> bool:
+        """Physics losses are on from epoch physics_warmup + 1 (epochs are 1-indexed)."""
+        return self.is_physics and epoch > self.physics_warmup
+
+    def _targets(self, batch: dict) -> dict:
+        t = {"label": batch["label"].to(self.device, non_blocking=True),
+             "stability": batch["stability"].to(self.device, non_blocking=True)}
+        if "physics" in batch:
+            t["physics"] = batch["physics"].to(self.device, non_blocking=True)
+        return t
 
     def _forward_and_loss(self, batch: dict, apply_physics: bool = True):
-        image       = batch["image"].to(self.device)
-        task_id     = batch["task_id"].to(self.device)
-        grasp_point = batch["grasp_point"].to(self.device)
-        label       = batch["label"].to(self.device)
-        stability   = batch["stability"].to(self.device)
+        image = batch["image"].to(self.device, non_blocking=True)
+        task_id = batch["task_id"].to(self.device, non_blocking=True)
+        grasp_point = batch["grasp_point"].to(self.device, non_blocking=True)
+        with torch.autocast(device_type="cuda", enabled=self.use_amp):
+            outputs = self.model(image, task_id, grasp_point)
+        loss, breakdown = self.loss_fn(outputs, self._targets(batch), apply_physics)
+        return loss, breakdown, outputs
 
-        if self.is_physics:
-            logit_cls, pred_stab, pred_physics = self.model(image, task_id, grasp_point)
-            loss, breakdown = self.loss_fn(
-                logit_cls, pred_stab, pred_physics,
-                label, stability, apply_physics
-            )
-        else:
-            logit_cls, pred_stab = self.model(image, task_id, grasp_point)
-            loss, breakdown = self.loss_fn(logit_cls, pred_stab, label, stability)
+    def _iterate(self, loader, desc):
+        if not self.progress:
+            return loader
+        try:
+            from tqdm import tqdm
+            return tqdm(loader, desc=desc, leave=False)
+        except ImportError:
+            return loader
 
-        return loss, breakdown, torch.sigmoid(logit_cls).detach().cpu().numpy(), \
-               torch.sigmoid(pred_stab).detach().cpu().numpy()
+    # ── one epoch ────────────────────────────────────────────────────────────
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # One epoch
-    # ──────────────────────────────────────────────────────────────────────────
-
-    def _run_epoch(self, split: str, epoch: int) -> tuple:
-        is_train = (split == "train")
-        apply_physics = is_train and (epoch >= self.physics_warmup)
-
-        self.model.train() if is_train else self.model.eval()
+    def _run_epoch(self, split: str, epoch: int) -> dict:
+        is_train = split == "train"
+        apply_physics = self.physics_active(epoch)
+        self.model.train(is_train)
         loader = self.loaders[split]
 
-        total_loss  = 0.0
-        all_labels  = []
-        all_probs   = []
-        all_stab_t  = []
-        all_stab_p  = []
-        all_tasks   = []
-        all_objects = []
-        breakdown_accum = {}
+        acc = {k: [] for k in ("labels", "probs", "stab_t", "stab_p", "phys_t", "phys_p",
+                               "tasks", "objects", "regions", "images")}
+        sums, n_batches, core_loss = {}, 0, 0.0
 
-        ctx = torch.enable_grad() if is_train else torch.no_grad()
-        with ctx:
-            for batch in loader:
+        with torch.set_grad_enabled(is_train):
+            for batch in self._iterate(loader, f"{split} {epoch}"):
                 if is_train:
-                    self.optimizer.zero_grad()
-
-                loss, breakdown, probs, pred_stab = self._forward_and_loss(
-                    batch, apply_physics
-                )
+                    self.optimizer.zero_grad(set_to_none=True)
+                loss, breakdown, out = self._forward_and_loss(batch, apply_physics)
 
                 if is_train:
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
-                    self.optimizer.step()
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"Non-finite loss at epoch {epoch}: {breakdown}")
+                    if self.scaler is not None:
+                        self.scaler.scale(loss).backward()
+                        self.scaler.unscale_(self.optimizer)
+                        if self.grad_clip > 0:
+                            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
+                    else:
+                        loss.backward()
+                        if self.grad_clip > 0:
+                            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                        self.optimizer.step()
 
-                total_loss += loss.item()
-                all_labels.extend(batch["label"].numpy().tolist())
-                all_probs.extend(probs.flatten().tolist())
-                all_stab_t.extend(batch["stability"].numpy().tolist())
-                all_stab_p.extend(pred_stab.flatten().tolist())
-                all_tasks.extend(batch["task_name"])
-                all_objects.extend(batch["object_name"])
-
+                n_batches += 1
                 for k, v in breakdown.items():
-                    breakdown_accum[k] = breakdown_accum.get(k, 0) + v
+                    sums[k] = sums.get(k, 0.0) + v
+                core_loss += breakdown["L_cls"] + self.loss_fn.lambda_reg * breakdown["L_reg"]
 
-        n_batches = len(loader)
-        avg_loss  = total_loss / n_batches
-        avg_breakdown = {k: v / n_batches for k, v in breakdown_accum.items()}
+                acc["labels"].append(batch["label"].numpy())
+                acc["stab_t"].append(batch["stability"].numpy())
+                acc["phys_t"].append(batch["physics"].numpy())
+                acc["probs"].append(torch.sigmoid(out["logit_cls"].float()).detach().cpu().view(-1).numpy())
+                acc["stab_p"].append(torch.sigmoid(out["pred_stab"].float()).detach().cpu().view(-1).numpy())
+                if "pred_physics" in out:
+                    acc["phys_p"].append(
+                        torch.sigmoid(out["pred_physics"].float()).detach().cpu().view(-1).numpy())
+                acc["tasks"] += list(batch["task_name"])
+                acc["objects"] += list(batch["object_name"])
+                acc["regions"] += list(batch["region"])
+                acc["images"] += list(batch["image_name"])
 
-        labels  = np.array(all_labels)
-        probs   = np.array(all_probs)
-        stab_t  = np.array(all_stab_t)
-        stab_p  = np.array(all_stab_p)
+        if n_batches == 0:
+            raise RuntimeError(f"Split {split!r} produced no batches.")
 
-        cls_metrics  = compute_classification_metrics(labels, probs)
-        reg_metrics  = compute_regression_metrics(stab_t, stab_p)
-        task_metrics = compute_task_breakdown(labels, probs, all_tasks)
-        obj_metrics  = compute_object_breakdown(labels, probs, all_objects)
+        arrays = {k: np.concatenate(acc[k]) if acc[k] else None
+                  for k in ("labels", "probs", "stab_t", "stab_p", "phys_t", "phys_p")}
+        labels, probs = arrays["labels"], arrays["probs"]
 
-        return avg_loss, avg_breakdown, cls_metrics, reg_metrics, task_metrics, obj_metrics, \
-               labels, probs, stab_p
+        metrics = {"loss": core_loss / n_batches}
+        metrics.update(compute_classification_metrics(labels, probs))
+        metrics.update(compute_regression_metrics(arrays["stab_t"], arrays["stab_p"], "stab_"))
+        if arrays["phys_p"] is not None:
+            metrics.update(compute_regression_metrics(arrays["phys_t"], arrays["phys_p"], "phys_"))
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Full training loop
-    # ──────────────────────────────────────────────────────────────────────────
+        gqs = compute_gqs(probs, arrays["stab_p"], arrays["phys_p"], self.inf_cfg)
+        groups = [f"{i}|{t}" for i, t in zip(acc["images"], acc["tasks"])]
+        if not is_train:
+            metrics.update(compute_ranking_metrics(labels, gqs, groups, "rank_"))
 
-    def train(self):
-        self.model.backbone.freeze_backbone()
-        self.logger.info(f"Backbone frozen for first {self.freeze_epochs} epochs.")
-
-        for epoch in range(1, self.epochs + 1):
-            t0 = time.time()
-
-            # Unfreeze backbone after warmup
-            if epoch == self.freeze_epochs + 1:
-                self.model.backbone.unfreeze_backbone()
-                self.logger.info(f"Epoch {epoch}: Backbone unfrozen.")
-
-            # Physics loss gate
-            if self.is_physics and epoch == self.physics_warmup + 1:
-                self.logger.info(f"Epoch {epoch}: Physics loss activated.")
-
-            # ── Train ──
-            (tr_loss, tr_break, tr_cls, tr_reg,
-             tr_task, tr_obj, _, _, _) = self._run_epoch("train", epoch)
-
-            # ── Val ──
-            (vl_loss, vl_break, vl_cls, vl_reg,
-             vl_task, vl_obj, vl_labels, vl_probs, vl_stab_p) = self._run_epoch("val", epoch)
-
-            # ── Scheduler ──
-            if isinstance(self.scheduler, ReduceLROnPlateau):
-                self.scheduler.step(vl_loss)
-            else:
-                self.scheduler.step()
-
-            # ── Logging ──
-            self._log_epoch(epoch, tr_loss, tr_break, tr_cls, tr_reg,
-                            vl_loss, vl_break, vl_cls, vl_reg,
-                            vl_task, vl_obj)
-
-            # ── Checkpoint ──
-            if vl_loss < self.best_val_loss:
-                self.best_val_loss = vl_loss
-                self.best_state    = copy.deepcopy(self.model.state_dict())
-                self._save_checkpoint(epoch, vl_loss)
-
-            elapsed = time.time() - t0
-            self.logger.info(
-                f"Epoch {epoch:3d}/{self.epochs} | "
-                f"Train: {tr_loss:.4f} | Val: {vl_loss:.4f} | "
-                f"Acc: {vl_cls['accuracy']:.4f} | "
-                f"F1: {vl_cls['f1']:.4f} | "
-                f"LR: {self.optimizer.param_groups[0]['lr']:.2e} | "
-                f"{elapsed:.1f}s"
-            )
-
-            # ── TensorBoard figures (every 10 epochs) ──
-            if epoch % 10 == 0:
-                self._log_figures(epoch, vl_labels, vl_probs, vl_stab_p, vl_obj)
-
-            # ── Early stopping ──
-            if self.early_stop.step(vl_loss):
-                self.logger.info(f"Early stopping at epoch {epoch}.")
-                break
-
-        self.logger.info("Training complete. Running final test evaluation...")
-        self.model.load_state_dict(self.best_state)
-        test_metrics = self.evaluate("test")
-        self.logger.close()
-        return test_metrics
-
-    def _log_epoch(self, epoch, tr_loss, tr_break, tr_cls, tr_reg,
-                   vl_loss, vl_break, vl_cls, vl_reg, vl_task, vl_obj):
-        self.logger.log_scalars("train", {"loss": tr_loss, **tr_cls, **tr_reg}, epoch)
-        self.logger.log_scalars("val",   {"loss": vl_loss, **vl_cls, **vl_reg}, epoch)
-        self.logger.log_scalars("train/breakdown", tr_break, epoch)
-        self.logger.log_scalars("val/breakdown",   vl_break, epoch)
-        self.logger.log_scalars("val/per_task",    vl_task,  epoch)
-        self.logger.log_scalars("val/per_object",  vl_obj,   epoch)
-        self.logger.log_scalars("lr", {"lr": self.optimizer.param_groups[0]["lr"]}, epoch)
-
-    def _log_figures(self, epoch, labels, probs, stab_p, object_names):
-        preds = (probs >= 0.5).astype(int)
-        cm_fig   = plot_confusion_matrix(labels, preds, f"Confusion Matrix — Epoch {epoch}")
-        cal_fig  = plot_calibration_curve(labels, probs, f"Calibration — Epoch {epoch}")
-
-        obj_breakdown = compute_object_breakdown(labels, probs, list(object_names))
-        obj_fig  = plot_per_object_accuracy(obj_breakdown, f"Per-Object Acc — Epoch {epoch}")
-
-        gqs = self.inf_cfg["alpha"] * probs + (1 - self.inf_cfg["alpha"]) * stab_p
-        gqs_fig  = plot_gqs_distribution(gqs, labels, f"GQS Distribution — Epoch {epoch}")
-
-        self.logger.writer.add_figure("val/confusion_matrix", cm_fig,  epoch)
-        self.logger.writer.add_figure("val/calibration",      cal_fig, epoch)
-        self.logger.writer.add_figure("val/per_object_acc",   obj_fig, epoch)
-        self.logger.writer.add_figure("val/gqs_distribution", gqs_fig, epoch)
-
-    def _save_checkpoint(self, epoch: int, val_loss: float):
-        path = os.path.join(self.ckpt_dir, f"best_model.pt")
-        torch.save({
-            "epoch":      epoch,
-            "val_loss":   val_loss,
-            "model_name": self.model_name,
-            "state_dict": self.model.state_dict(),
-            "optimizer":  self.optimizer.state_dict(),
-            "config":     self.cfg,
-        }, path)
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Evaluation
-    # ──────────────────────────────────────────────────────────────────────────
-
-    def evaluate(self, split: str = "test") -> dict:
-        (loss, breakdown, cls_m, reg_m,
-         task_m, obj_m, labels, probs, stab_p) = self._run_epoch(split, epoch=0)
-
-        metrics = {
-            "loss": loss,
-            **cls_m, **reg_m, **task_m, **obj_m
+        return {
+            "metrics": metrics,
+            "breakdown": {k: v / n_batches for k, v in sums.items()},
+            "task": compute_task_breakdown(labels, probs, acc["tasks"]),
+            "object": compute_object_breakdown(labels, probs, acc["objects"]),
+            "region": compute_region_breakdown(labels, probs, acc["regions"]),
+            "labels": labels, "probs": probs, "gqs": gqs,
+            "stab_p": arrays["stab_p"], "phys_p": arrays["phys_p"],
         }
 
-        self.logger.info(f"\n{'='*50}")
-        self.logger.info(f"  {split.upper()} EVALUATION — {self.model_name}")
-        self.logger.info(f"{'='*50}")
-        for k, v in metrics.items():
-            self.logger.info(f"  {k:25s}: {v:.4f}")
+    # ── training loop ────────────────────────────────────────────────────────
 
+    def _monitor_value(self, val: dict) -> float:
+        key = self.monitor[len("val_"):]
+        return float(val["metrics"][key])
+
+    def fit(self, epoch_callback: Optional[Callable[[int, dict], None]] = None,
+            evaluate_test: bool = True) -> dict:
+        """
+        Train with early stopping. `epoch_callback(epoch, val_metrics)` is called
+        after every epoch (used for Optuna pruning; it may raise to abort).
+        Returns {"best_epoch", "best_score", "monitor", "test": metrics | None}.
+        """
+        if self.freeze_epochs > 0:
+            self.model.freeze_backbone()
+            self.logger.info(f"Backbone frozen for the first {self.freeze_epochs} epoch(s).")
+
+        try:
+            for epoch in range(1, self.epochs + 1):
+                t0 = time.time()
+                if self.freeze_epochs > 0 and epoch == self.freeze_epochs + 1:
+                    self.model.unfreeze_backbone()
+                    self.logger.info(f"Epoch {epoch}: backbone unfrozen.")
+                if self.is_physics and epoch == self.physics_warmup + 1:
+                    self.logger.info(f"Epoch {epoch}: physics losses activated.")
+
+                tr = self._run_epoch("train", epoch)
+                vl = self._run_epoch("val", epoch)
+                score = self._monitor_value(vl)
+
+                if isinstance(self.scheduler, ReduceLROnPlateau):
+                    self.scheduler.step(score)
+                else:
+                    self.scheduler.step()
+
+                self._log_epoch(epoch, tr, vl)
+
+                if self.early_stop.improved(score):
+                    self.best_score, self.best_epoch = score, epoch
+                    self.best_state = {k: v.detach().cpu().clone()
+                                       for k, v in self.model.state_dict().items()}
+                    if self.save_checkpoints:
+                        self._save_checkpoint(epoch, vl["metrics"])
+
+                m = vl["metrics"]
+                self.logger.info(
+                    f"Epoch {epoch:3d}/{self.epochs} | train {tr['metrics']['loss']:.4f} | "
+                    f"val {m['loss']:.4f} | acc {m['accuracy']:.4f} | f1 {m['f1']:.4f} | "
+                    f"auroc {m['auroc']:.4f} | top1 {m['rank_top1_success']:.3f} | "
+                    f"lr {self.optimizer.param_groups[0]['lr']:.2e} | {time.time() - t0:.1f}s"
+                    + (" *" if self.best_epoch == epoch else ""))
+
+                if self.figures_every and epoch % self.figures_every == 0:
+                    self._log_figures(epoch, vl)
+
+                if epoch_callback is not None:
+                    epoch_callback(epoch, vl["metrics"])
+
+                if self.early_stop.step(score):
+                    self.logger.info(f"Early stopping at epoch {epoch} "
+                                     f"(best epoch {self.best_epoch}).")
+                    break
+
+            if self.best_state is None:
+                raise RuntimeError("Validation metric never became finite — training diverged.")
+            self.model.load_state_dict(self.best_state)
+            self.logger.info(f"Restored best model from epoch {self.best_epoch} "
+                             f"({self.monitor} = {self.best_score:.4f}).")
+            self._save_curves()
+
+            test = None
+            if evaluate_test and "test" in self.loaders:
+                test = self.evaluate("test")
+                if self.save_checkpoints:
+                    with open(os.path.join(self.ckpt_dir, "test_metrics.json"), "w") as f:
+                        json.dump(to_builtin(test), f, indent=2)
+            return {"best_epoch": self.best_epoch, "best_score": self.best_score,
+                    "monitor": self.monitor, "test": test}
+        finally:
+            self.logger.close()
+
+    def train(self) -> dict:
+        """Full training + test evaluation. Returns the flat test-metrics dict."""
+        return self.fit(evaluate_test=True)["test"] or {}
+
+    # ── logging ──────────────────────────────────────────────────────────────
+
+    def _log_epoch(self, epoch: int, tr: dict, vl: dict):
+        lg = self.logger
+        lg.log_scalars("train", tr["metrics"], epoch)
+        lg.log_scalars("val", vl["metrics"], epoch)
+        lg.log_scalars("train/breakdown", tr["breakdown"], epoch)
+        lg.log_scalars("val/breakdown", vl["breakdown"], epoch)
+        lg.log_scalars("val/per_task", vl["task"], epoch)
+        lg.log_scalars("val/per_object", vl["object"], epoch)
+        lg.log_scalars("val/per_region", vl["region"], epoch)
+        for g in self.optimizer.param_groups:
+            lg.log_scalars("lr", {g.get("name", "group"): g["lr"]}, epoch)
+
+    def _log_figures(self, epoch: int, vl: dict):
+        import matplotlib.pyplot as plt
+        labels, probs = vl["labels"], vl["probs"]
+        figs = {
+            "val/confusion_matrix": plot_confusion_matrix(
+                labels, (probs >= 0.5).astype(int), f"Confusion matrix — epoch {epoch}"),
+            "val/calibration": plot_calibration_curve(labels, probs, f"Calibration — epoch {epoch}"),
+            "val/per_object_acc": plot_per_object_accuracy(
+                vl["object"], f"Per-object accuracy — epoch {epoch}"),
+            "val/gqs_distribution": plot_gqs_distribution(
+                vl["gqs"], labels, f"GQS — epoch {epoch}", self.inf_cfg.get("thresholds")),
+        }
+        for tag, fig in figs.items():
+            self.logger.writer.add_figure(tag, fig, epoch)
+            plt.close(fig)
+
+    def _save_curves(self):
+        import matplotlib.pyplot as plt
+        fig = plot_loss_curves(self.logger.history, self.model_name)
+        fig.savefig(os.path.join(self.logger.run_dir, "learning_curves.png"), dpi=120)
+        if self.save_checkpoints:
+            fig.savefig(os.path.join(self.ckpt_dir, "learning_curves.png"), dpi=120)
+            with open(os.path.join(self.ckpt_dir, "history.json"), "w") as f:
+                json.dump(self.logger.history, f)
+        plt.close(fig)
+
+    def _save_checkpoint(self, epoch: int, val_metrics: dict):
+        torch.save({
+            "epoch": int(epoch),
+            "model_type": self.model_type,
+            "model_name": self.model_name,
+            "monitor": self.monitor,
+            "best_score": float(self.best_score),
+            "val_metrics": to_builtin(val_metrics),
+            "state_dict": self.model.state_dict(),
+            "config": self.cfg,
+        }, os.path.join(self.ckpt_dir, "best_model.pt"))
+
+    # ── evaluation ───────────────────────────────────────────────────────────
+
+    def evaluate(self, split: str = "test") -> dict:
+        r = self._run_epoch(split, epoch=self.epochs + 1)  # physics terms on for logging
+        metrics = {**r["metrics"], **r["task"], **r["object"], **r["region"]}
+        self.logger.info("=" * 56)
+        self.logger.info(f"  {split.upper()} EVALUATION — {self.model_name}")
+        self.logger.info("=" * 56)
+        for k, v in metrics.items():
+            self.logger.info(f"  {k:28s}: {v:.4f}")
         return metrics
+
+
+def load_checkpoint(path: str, map_location="cpu") -> dict:
+    """Load a checkpoint written by Trainer (config + state dict, no pickled code)."""
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except TypeError:  # torch < 1.13 has no weights_only
+        return torch.load(path, map_location=map_location)

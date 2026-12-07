@@ -1,195 +1,143 @@
 """
-Loss functions for both models.
+Loss functions.
 
-Baseline   : BCE + MSE
-Physics    : BCE + MSE + consistency + ranking + region-margin
+Baseline : L = BCE(cls) + λ_reg · MSE(σ(stab), stability)
+Physics  : L = BCE(cls) + λ_reg · MSE(σ(stab), stability)
+             + λ_physics · ( λ_consist · MSE(σ(phys), physics_target)
+                           + λ_rank    · pairwise ranking hinge on σ(cls)
+                           + λ_region  · margin hinge on σ(cls) )
+           The bracket is gated: only applied after `physics_warmup_epochs`.
 
-All losses return scalar tensors. Physics loss also returns a breakdown dict
-for TensorBoard logging.
+Both losses take `(outputs, targets, apply_physics)` where
+    outputs = model(...)                          {"logit_cls", "pred_stab", ["pred_physics"]}
+    targets = {"label", "stability", ["physics"]} tensors of shape [B]
+and return (total_loss_tensor, breakdown_dict_of_floats).
 """
+
+from __future__ import annotations
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Baseline Loss
-# ─────────────────────────────────────────────────────────────────────────────
+def _flat(t: torch.Tensor) -> torch.Tensor:
+    return t.reshape(-1).float()
 
-class BaselineLoss(nn.Module):
-    """
-    L = L_cls + λ_reg * L_reg
-    """
 
-    def __init__(self, lambda_reg: float = 0.5):
-        super().__init__()
-        self.lambda_reg = lambda_reg
+def classification_loss(logit_cls, label):
+    return F.binary_cross_entropy_with_logits(_flat(logit_cls), _flat(label))
 
-    def forward(self, logit_cls: torch.Tensor,
-                pred_stab: torch.Tensor,
-                label: torch.Tensor,
-                stab_target: torch.Tensor) -> tuple:
-        """
-        Args:
-            logit_cls   : [B, 1]  raw logit
-            pred_stab   : [B, 1]  raw (pre-sigmoid)
-            label       : [B]     float {0, 1}
-            stab_target : [B]     float [0, 1]
-        Returns:
-            total_loss  : scalar
-            breakdown   : dict for logging
-        """
-        label = label.view(-1, 1)
-        stab_target = stab_target.view(-1, 1)
 
-        L_cls = F.binary_cross_entropy_with_logits(logit_cls, label)
-        L_reg = F.mse_loss(torch.sigmoid(pred_stab), stab_target)
-
-        total = L_cls + self.lambda_reg * L_reg
-
-        return total, {
-            "L_total": total.item(),
-            "L_cls":   L_cls.item(),
-            "L_reg":   L_reg.item()
-        }
+def regression_loss(pred, target):
+    return F.mse_loss(torch.sigmoid(_flat(pred)), _flat(target))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Physics Loss Components
+# Physics-model auxiliary losses
 # ─────────────────────────────────────────────────────────────────────────────
 
-def consistency_loss(pred_physics: torch.Tensor,
-                     stab_target: torch.Tensor) -> torch.Tensor:
-    """
-    Physics head should match dataset stability score.
-    L_consist = MSE(σ(pred_physics), stab_target)
-    """
-    return F.mse_loss(torch.sigmoid(pred_physics), stab_target.view(-1, 1))
+def consistency_loss(pred_physics: torch.Tensor, physics_target: torch.Tensor) -> torch.Tensor:
+    """Physics head should match the physical-plausibility target: MSE(σ(phys), target)."""
+    return regression_loss(pred_physics, physics_target)
 
 
-def ranking_loss(logit_cls: torch.Tensor,
-                 label: torch.Tensor,
+def ranking_loss(logit_cls: torch.Tensor, label: torch.Tensor,
                  margin: float = 0.10) -> torch.Tensor:
     """
-    For all pairs (i,j) where label_i > label_j:
-    enforce pred_i > pred_j by at least `margin`.
-
-    Vectorized pairwise over batch — O(B²) but B is small (32).
+    For every pair (i, j) with label_i = 1 and label_j = 0 enforce
+    σ(cls_i) ≥ σ(cls_j) + margin. Averaged over the valid pairs only (0 if none).
     """
-    p = torch.sigmoid(logit_cls).squeeze()   # [B]
-    l = label.squeeze().float()              # [B]
+    p = torch.sigmoid(_flat(logit_cls))
+    l = _flat(label)
+    mask = (l.unsqueeze(1) - l.unsqueeze(0)) > 0          # [B, B]: i positive, j negative
+    n_pairs = mask.sum()
+    if n_pairs == 0:
+        return p.sum() * 0.0                               # keeps the graph, zero gradient
+    diff = p.unsqueeze(1) - p.unsqueeze(0)
+    return (F.relu(margin - diff) * mask).sum() / n_pairs
 
-    # Pairwise label difference
-    diff_label = l.unsqueeze(1) - l.unsqueeze(0)    # [B, B]
-    diff_pred  = p.unsqueeze(1) - p.unsqueeze(0)    # [B, B]
 
-    # Only penalize pairs where label_i > label_j
-    mask = (diff_label > 0).float()
-    loss = mask * F.relu(margin - diff_pred)
+def region_margin_loss(logit_cls: torch.Tensor, label: torch.Tensor,
+                       pos_margin: float = 0.60, neg_margin: float = 0.40) -> torch.Tensor:
+    """Positives must score above `pos_margin`, negatives below `neg_margin`."""
+    p = torch.sigmoid(_flat(logit_cls))
+    l = _flat(label)
+    loss = l * F.relu(pos_margin - p) + (1.0 - l) * F.relu(p - neg_margin)
     return loss.mean()
 
 
-def region_margin_loss(logit_cls: torch.Tensor,
-                       label: torch.Tensor,
-                       pos_margin: float = 0.60,
-                       neg_margin: float = 0.40) -> torch.Tensor:
-    """
-    Positive samples (label=1) must score above pos_margin.
-    Negative samples (label=0) must score below neg_margin.
-    Encourages well-separated predictions regardless of ranking.
-    """
-    p = torch.sigmoid(logit_cls).squeeze()   # [B]
-    l = label.squeeze().float()              # [B]
-
-    pos_mask = (l == 1).float()
-    neg_mask = (l == 0).float()
-
-    L_pos = pos_mask * F.relu(pos_margin - p)
-    L_neg = neg_mask * F.relu(p - neg_margin)
-
-    return (L_pos + L_neg).mean()
-
-
 # ─────────────────────────────────────────────────────────────────────────────
-# Physics Model Loss
+# Loss modules
 # ─────────────────────────────────────────────────────────────────────────────
+
+class BaselineLoss(nn.Module):
+    """L = L_cls + λ_reg · L_reg"""
+
+    def __init__(self, lambda_reg: float = 0.5):
+        super().__init__()
+        self.lambda_reg = float(lambda_reg)
+
+    @classmethod
+    def from_config(cls, cfg: dict):
+        return cls(cfg["losses"]["baseline"]["lambda_reg"])
+
+    def forward(self, outputs: dict, targets: dict, apply_physics: bool = True):
+        L_cls = classification_loss(outputs["logit_cls"], targets["label"])
+        L_reg = regression_loss(outputs["pred_stab"], targets["stability"])
+        total = L_cls + self.lambda_reg * L_reg
+        return total, {"L_total": total.item(), "L_cls": L_cls.item(), "L_reg": L_reg.item()}
+
 
 class PhysicsLoss(nn.Module):
     """
-    L = L_cls
-      + λ_reg     * L_reg
-      + λ_physics * (λ_consist * L_consist + λ_rank * L_rank + λ_region * L_region)
-
-    Physics loss is gated: only applied after `warmup_epochs`.
-    Pass `apply_physics=False` during warmup.
+    L = L_cls + λ_reg · L_reg
+      + [apply_physics] λ_physics · (λ_consist · L_consist + λ_rank · L_rank + λ_region · L_region)
     """
 
     def __init__(self, cfg: dict):
         super().__init__()
-        loss_cfg = cfg["losses"]["physics"]
+        c = cfg["losses"]["physics"]
+        self.lambda_reg = float(c["lambda_reg"])
+        self.lambda_physics = float(c["lambda_physics"])
+        self.lambda_consist = float(c["lambda_consist"])
+        self.lambda_rank = float(c["lambda_rank"])
+        self.lambda_region = float(c["lambda_region"])
+        self.rank_margin = float(c["rank_margin"])
+        self.pos_margin = float(c["pos_margin"])
+        self.neg_margin = float(c["neg_margin"])
 
-        self.lambda_reg     = loss_cfg["lambda_reg"]
-        self.lambda_physics = loss_cfg["lambda_physics"]
-        self.lambda_consist = loss_cfg["lambda_consist"]
-        self.lambda_rank    = loss_cfg["lambda_rank"]
-        self.lambda_region  = loss_cfg["lambda_region"]
-        self.rank_margin    = loss_cfg["rank_margin"]
-        self.pos_margin     = loss_cfg["pos_margin"]
-        self.neg_margin     = loss_cfg["neg_margin"]
+    @classmethod
+    def from_config(cls, cfg: dict):
+        return cls(cfg)
 
-    def forward(self, logit_cls: torch.Tensor,
-                pred_stab: torch.Tensor,
-                pred_physics: torch.Tensor,
-                label: torch.Tensor,
-                stab_target: torch.Tensor,
-                apply_physics: bool = True) -> tuple:
-        """
-        Args:
-            logit_cls    : [B, 1]
-            pred_stab    : [B, 1]
-            pred_physics : [B, 1]
-            label        : [B]   float
-            stab_target  : [B]   float
-            apply_physics: bool  — False during warmup epochs
-        """
-        label       = label.view(-1)
-        stab_target = stab_target.view(-1, 1)
-
-        L_cls = F.binary_cross_entropy_with_logits(
-            logit_cls, label.view(-1, 1).float()
-        )
-        L_reg = F.mse_loss(torch.sigmoid(pred_stab), stab_target)
-
-        breakdown = {
-            "L_cls":     L_cls.item(),
-            "L_reg":     L_reg.item(),
-            "L_consist": 0.0,
-            "L_rank":    0.0,
-            "L_region":  0.0,
-            "L_physics": 0.0,
-        }
-
+    def forward(self, outputs: dict, targets: dict, apply_physics: bool = True):
+        label = targets["label"]
+        L_cls = classification_loss(outputs["logit_cls"], label)
+        L_reg = regression_loss(outputs["pred_stab"], targets["stability"])
         total = L_cls + self.lambda_reg * L_reg
+        breakdown = {"L_cls": L_cls.item(), "L_reg": L_reg.item(), "L_consist": 0.0,
+                     "L_rank": 0.0, "L_region": 0.0, "L_physics": 0.0}
 
         if apply_physics:
-            L_consist = consistency_loss(pred_physics, stab_target.squeeze())
-            L_rank    = ranking_loss(logit_cls, label, self.rank_margin)
-            L_region  = region_margin_loss(logit_cls, label,
-                                           self.pos_margin, self.neg_margin)
-
-            L_phys = (self.lambda_consist * L_consist +
-                      self.lambda_rank    * L_rank    +
-                      self.lambda_region  * L_region)
-
+            phys_target = targets.get("physics", targets["stability"])
+            L_consist = consistency_loss(outputs["pred_physics"], phys_target)
+            L_rank = ranking_loss(outputs["logit_cls"], label, self.rank_margin)
+            L_region = region_margin_loss(outputs["logit_cls"], label,
+                                          self.pos_margin, self.neg_margin)
+            L_phys = (self.lambda_consist * L_consist + self.lambda_rank * L_rank
+                      + self.lambda_region * L_region)
             total = total + self.lambda_physics * L_phys
-
-            breakdown.update({
-                "L_consist": L_consist.item(),
-                "L_rank":    L_rank.item(),
-                "L_region":  L_region.item(),
-                "L_physics": L_phys.item(),
-            })
+            breakdown.update({"L_consist": L_consist.item(), "L_rank": L_rank.item(),
+                              "L_region": L_region.item(), "L_physics": L_phys.item()})
 
         breakdown["L_total"] = total.item()
         return total, breakdown
+
+
+def build_loss(cfg: dict, model_type: str) -> nn.Module:
+    if model_type == "baseline":
+        return BaselineLoss.from_config(cfg)
+    if model_type == "physics":
+        return PhysicsLoss.from_config(cfg)
+    raise ValueError(f"Unknown model type {model_type!r}")

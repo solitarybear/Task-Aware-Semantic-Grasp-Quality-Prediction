@@ -1,170 +1,169 @@
 """
-Hyperparameter tuning with Optuna (TPE sampler + Median pruner).
-Tunes both baseline and physics models.
-Run: python tune/hyperparameter_tune.py --model baseline --trials 30
+Hyperparameter tuning with Optuna (TPE sampler + median pruner).
+
+Each trial trains with the real Trainer for `trial_epochs`, reports the
+monitored validation metric every epoch (so bad trials are pruned early) and
+returns the best value. Results go to <output_dir>/tune/:
+    best_params_<model>.json   the winning hyperparameters
+    best_config_<model>.yaml   full config with them applied — train with
+                               python run.py --stage train --config <that file>
+
+Run: python run.py --stage tune --model baseline --trials 30
 """
 
-import sys, os
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from __future__ import annotations
 
 import argparse
 import copy
-import yaml
-import torch
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 import optuna
-from optuna.samplers import TPESampler
-from optuna.pruners  import MedianPruner
+from optuna.pruners import MedianPruner, NopPruner
+from optuna.samplers import RandomSampler, TPESampler
 
 from dataset.dataloader import build_dataloaders
-from models.baseline    import ResNetFiLM
-from models.physics     import ResNetFiLMPhysics
-from losses.losses      import BaselineLoss, PhysicsLoss
-from train.trainer      import Trainer
+from losses.losses import build_loss
+from models import build_model
+from train.trainer import Trainer
+from utils.common import load_config, save_config, set_seed
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Objective
-# ─────────────────────────────────────────────────────────────────────────────
+def apply_params(cfg: dict, params: dict, model_type: str) -> dict:
+    """Write sampled hyperparameters into a copy of the config."""
+    cfg = copy.deepcopy(cfg)
+    mapping = {
+        "lr": ("optimizer", "lr"),
+        "weight_decay": ("optimizer", "weight_decay"),
+        "dropout": ("model", "dropout"),
+        "task_embed_dim": ("model", "task_embed_dim"),
+        "batch_size": ("training", "batch_size"),
+        "lambda_physics": ("losses", "physics", "lambda_physics"),
+    }
+    for k, v in params.items():
+        if k == "lambda_reg":
+            cfg["losses"]["baseline"]["lambda_reg"] = v
+            cfg["losses"]["physics"]["lambda_reg"] = v
+        elif k in mapping:
+            node = cfg
+            *path, last = mapping[k]
+            for p in path:
+                node = node[p]
+            node[last] = v
+    return cfg
+
+
+def sample_params(trial: optuna.Trial, ss: dict, model_type: str) -> dict:
+    params = {
+        "lr": trial.suggest_float("lr", *ss["lr"], log=True),
+        "weight_decay": trial.suggest_float("weight_decay", *ss["weight_decay"], log=True),
+        "dropout": trial.suggest_float("dropout", *ss["dropout"]),
+        "lambda_reg": trial.suggest_float("lambda_reg", *ss["lambda_reg"]),
+        "batch_size": trial.suggest_categorical("batch_size", ss["batch_size"]),
+        "task_embed_dim": trial.suggest_categorical("task_embed_dim", ss["task_embed_dim"]),
+    }
+    if model_type == "physics":
+        params["lambda_physics"] = trial.suggest_float("lambda_physics", *ss["lambda_physics"])
+    return params
+
 
 def build_objective(base_cfg: dict, model_type: str, data_dir: str):
+    tune_cfg = base_cfg["hyperparameter_tune"]
 
     def objective(trial: optuna.Trial) -> float:
-        cfg = copy.deepcopy(base_cfg)
-        ss  = base_cfg["hyperparameter_tune"]["search_space"]
+        params = sample_params(trial, tune_cfg["search_space"], model_type)
+        cfg = apply_params(base_cfg, params, model_type)
+        tr = cfg["training"]
+        tr["epochs"] = int(tune_cfg.get("trial_epochs", 15))
+        tr["early_stopping_patience"] = int(tune_cfg.get("trial_patience", 5))
+        tr["physics_warmup_epochs"] = min(tr["physics_warmup_epochs"], max(tr["epochs"] // 3, 0))
+        cfg["model"]["freeze_backbone_epochs"] = min(cfg["model"]["freeze_backbone_epochs"],
+                                                     max(tr["epochs"] // 4, 0))
+        if cfg["scheduler"].get("T_max"):
+            cfg["scheduler"]["T_max"] = None
+        tr["log_figures_every"] = 0
+        set_seed(cfg["project"]["seed"] + trial.number)
 
-        # ── Sample hyperparameters ──
-        lr             = trial.suggest_float("lr",             *ss["lr"],             log=True)
-        weight_decay   = trial.suggest_float("weight_decay",   *ss["weight_decay"],   log=True)
-        dropout        = trial.suggest_float("dropout",        *ss["dropout"])
-        lambda_reg     = trial.suggest_float("lambda_reg",     *ss["lambda_reg"])
-        batch_size     = trial.suggest_categorical("batch_size", ss["batch_size"])
-        task_embed_dim = trial.suggest_categorical("task_embed_dim", ss["task_embed_dim"])
+        loaders = build_dataloaders(cfg, data_dir, splits=("train", "val"), verbose=False)
+        trainer = Trainer(build_model(cfg, model_type), build_loss(cfg, model_type), loaders, cfg,
+                          model_name=f"tune_{model_type}_t{trial.number:03d}",
+                          save_checkpoints=False, use_tensorboard=False, console=False)
 
-        # Apply to config
-        cfg["optimizer"]["lr"]          = lr
-        cfg["optimizer"]["weight_decay"] = weight_decay
-        cfg["model"]["dropout"]          = dropout
-        cfg["model"]["task_embed_dim"]   = task_embed_dim
-        cfg["training"]["batch_size"]    = batch_size
-        cfg["losses"]["baseline"]["lambda_reg"] = lambda_reg
+        def report(epoch: int, val_metrics: dict):
+            trial.report(float(val_metrics[trainer.monitor[len("val_"):]]), epoch)
+            if trial.should_prune():
+                raise optuna.TrialPruned()   # propagates through fit() to Optuna
 
-        if model_type == "physics":
-            lambda_physics = trial.suggest_float("lambda_physics", *ss["lambda_physics"])
-            cfg["losses"]["physics"]["lambda_reg"]     = lambda_reg
-            cfg["losses"]["physics"]["lambda_physics"] = lambda_physics
-
-        # Reduce epochs for tuning
-        cfg["training"]["epochs"]                   = 20
-        cfg["training"]["early_stopping_patience"]  = 5
-        cfg["training"]["freeze_backbone_epochs"]   = 2
-        cfg["training"]["physics_warmup_epochs"]    = 3
-
-        # ── Build components ──
-        try:
-            loaders = build_dataloaders(cfg, data_dir)
-
-            if model_type == "baseline":
-                model   = ResNetFiLM(cfg)
-                loss_fn = BaselineLoss(lambda_reg=lambda_reg)
-                trainer = Trainer(model, loss_fn, loaders, cfg,
-                                  model_name=f"tune_baseline_t{trial.number}",
-                                  is_physics=False)
-            else:
-                model   = ResNetFiLMPhysics(cfg)
-                loss_fn = PhysicsLoss(cfg)
-                trainer = Trainer(model, loss_fn, loaders, cfg,
-                                  model_name=f"tune_physics_t{trial.number}",
-                                  is_physics=True)
-
-            # Abbreviated training loop with pruning
-            best_val_loss = float("inf")
-            for epoch in range(1, cfg["training"]["epochs"] + 1):
-                trainer.model.train()
-                for batch in loaders["train"]:
-                    trainer.optimizer.zero_grad()
-                    loss, _, _, _ = trainer._forward_and_loss(
-                        batch, apply_physics=(epoch >= cfg["training"]["physics_warmup_epochs"])
-                    )
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(trainer.model.parameters(), 1.0)
-                    trainer.optimizer.step()
-
-                # Val
-                val_loss, _, val_cls, _, _, _, _, _, _ = trainer._run_epoch("val", epoch)
-                val_acc = val_cls["accuracy"]
-
-                trial.report(val_loss, epoch)
-                if trial.should_prune():
-                    trainer.logger.close()
-                    raise optuna.exceptions.TrialPruned()
-
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
-
-            trainer.logger.close()
-            return best_val_loss
-
-        except Exception as e:
-            print(f"Trial {trial.number} failed: {e}")
-            return float("inf")
+        result = trainer.fit(epoch_callback=report, evaluate_test=False)
+        print(f"  trial {trial.number:3d}: best {trainer.monitor} = {result['best_score']:.4f} "
+              f"@ epoch {result['best_epoch']}  {params}")
+        return float(result["best_score"])
 
     return objective
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Main
-# ─────────────────────────────────────────────────────────────────────────────
-
-def run_tuning(cfg_path: str, model_type: str, data_dir: str):
-    with open(cfg_path) as f:
-        cfg = yaml.safe_load(f)
-
+def run_tuning(cfg: dict | str, model_type: str, data_dir: str | None = None,
+               n_trials: int | None = None) -> dict:
+    if isinstance(cfg, str):
+        cfg = load_config(cfg)
+    data_dir = data_dir or cfg["paths"]["data_dir"]
     tune_cfg = cfg["hyperparameter_tune"]
+    n_trials = n_trials or int(tune_cfg["n_trials"])
+    monitor = cfg["training"].get("monitor", "val_loss")
+    seed = cfg["project"]["seed"]
 
-    study = optuna.create_study(
-        direction = "minimize",
-        sampler   = TPESampler(seed=cfg["project"]["seed"]),
-        pruner    = MedianPruner(n_startup_trials=5, n_warmup_steps=5),
-        study_name= f"semgrasp_{model_type}"
-    )
+    sampler = TPESampler(seed=seed) if tune_cfg.get("sampler", "tpe") == "tpe" \
+        else RandomSampler(seed=seed)
+    pruner = MedianPruner(n_startup_trials=5, n_warmup_steps=3) \
+        if tune_cfg.get("pruner", "median") == "median" else NopPruner()
 
-    study.optimize(
-        build_objective(cfg, model_type, data_dir),
-        n_trials  = tune_cfg["n_trials"],
-        timeout   = tune_cfg["timeout"],
-        n_jobs    = 1,    # Set >1 only if you have multiple GPUs
-        show_progress_bar = True
-    )
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="minimize" if monitor == "val_loss" else "maximize",
+                                sampler=sampler, pruner=pruner,
+                                study_name=f"semgrasp_{model_type}")
+    print(f"Tuning {model_type}: {n_trials} trials, objective = {monitor}")
+    study.optimize(build_objective(cfg, model_type, data_dir), n_trials=n_trials,
+                   timeout=tune_cfg.get("timeout"), catch=(RuntimeError, FloatingPointError))
 
+    completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    if not completed:
+        raise RuntimeError("No tuning trial completed successfully.")
+
+    best = study.best_trial
     print("\n" + "=" * 50)
-    print(f"BEST TRIAL ({model_type})")
+    print(f"BEST TRIAL ({model_type}) — #{best.number}")
     print("=" * 50)
-    print(f"  Val loss : {study.best_trial.value:.4f}")
-    print("  Params   :")
-    for k, v in study.best_trial.params.items():
+    print(f"  {monitor}: {best.value:.4f}")
+    for k, v in best.params.items():
         print(f"    {k:20s}: {v}")
+    n_pruned = sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials)
+    print(f"  trials: {len(completed)} complete, {n_pruned} pruned, "
+          f"{len(study.trials) - len(completed) - n_pruned} failed")
 
-    # Save best params
-    os.makedirs("tune", exist_ok=True)
-    import json
-    with open(f"tune/best_params_{model_type}.json", "w") as f:
-        json.dump(study.best_trial.params, f, indent=2)
-
-    print(f"\nBest params saved to tune/best_params_{model_type}.json")
-    return study.best_trial.params
+    out_dir = os.path.join(cfg["paths"]["output_dir"], "tune")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, f"best_params_{model_type}.json"), "w") as f:
+        json.dump({"value": best.value, "monitor": monitor, "params": best.params}, f, indent=2)
+    best_cfg = apply_params(cfg, best.params, model_type)
+    best_cfg.pop("profiles", None)
+    cfg_path = os.path.join(out_dir, f"best_config_{model_type}.yaml")
+    save_config(best_cfg, cfg_path)
+    print(f"\nBest params → {out_dir}/best_params_{model_type}.json")
+    print(f"Tuned config → {cfg_path}\n  retrain: python run.py --stage train "
+          f"--model {model_type} --config {cfg_path}")
+    return best.params
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config",   default="config/config.yaml")
-    parser.add_argument("--model",    choices=["baseline", "physics"], default="baseline")
-    parser.add_argument("--data_dir", default="data/")
-    parser.add_argument("--trials",   type=int, default=None)
-    args = parser.parse_args()
-
-    with open(args.config) as f:
-        cfg = yaml.safe_load(f)
-    if args.trials:
-        cfg["hyperparameter_tune"]["n_trials"] = args.trials
-
-    run_tuning(args.config, args.model, args.data_dir)
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", default="config/config.yaml")
+    p.add_argument("--profile", default=None)
+    p.add_argument("--model", choices=["baseline", "physics"], default="baseline")
+    p.add_argument("--data_dir", default=None)
+    p.add_argument("--trials", type=int, default=None)
+    p.add_argument("--set", dest="overrides", action="append", default=[])
+    a = p.parse_args()
+    run_tuning(load_config(a.config, a.profile, a.overrides), a.model, a.data_dir, a.trials)

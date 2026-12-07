@@ -1,169 +1,207 @@
 """
-DataLoader for Task-Aware Semantic Grasp Quality Prediction.
-Handles synthetic dataset with procedural image generation (no real images needed).
+Dataset / DataLoader for Task-Aware Semantic Grasp Quality Prediction.
+
+Images are rendered procedurally from the layout stored in each record (or read
+from `dataset.image_root` when real photos are available). Geometric
+augmentation is applied to the *layout and the grasp point together* and the
+regression targets are recomputed afterwards, so image, point, label and
+targets can never disagree.
 """
+
+from __future__ import annotations
 
 import json
 import os
 import random
-from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
 import torchvision.transforms as T
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+
+from dataset.geometry import affine_layout, compute_targets, fit_transform
+from dataset.render import generate_synthetic_image  # re-exported for convenience
+from utils.common import normalize_point
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
+__all__ = ["GraspDataset", "build_dataloaders", "generate_synthetic_image",
+           "image_transform", "IMAGENET_MEAN", "IMAGENET_STD"]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Procedural Image Generator
-# Generates synthetic object images so the pipeline works without real photos
-# ─────────────────────────────────────────────────────────────────────────────
-
-OBJECT_COLORS = {
-    "mug":      {"body": (180, 100,  60), "handle": (140,  70,  40)},
-    "knife":    {"blade": (200, 200, 210), "handle": (120,  80,  50)},
-    "hammer":   {"head": (160, 160, 160),  "handle": (100,  60,  30)},
-    "glass":    {"body": ( 70, 130, 200),  "handle": (200, 200, 200)},  # ← add
-    "pan":      {"body": (180, 180, 180),  "handle": ( 80,  60,  40)},  # ← add
-}
+def image_transform(img_size: int):
+    """PIL → normalised tensor (used for training data and at inference)."""
+    return T.Compose([
+        T.Resize((img_size, img_size)),
+        T.ToTensor(),
+        T.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+    ])
 
 
-def generate_synthetic_image(obj_name: str, regions: dict,
-                              img_size: int = 224,
-                              augment: bool = False) -> Image.Image:
-    """
-    Creates a plausible procedural RGB image for an object
-    by painting each region in a distinct color with noise.
-    """
-    img = Image.new("RGB", (img_size, img_size), (240, 235, 220))
-    draw = ImageDraw.Draw(img)
+def load_records(json_path: str) -> list:
+    if not os.path.exists(json_path):
+        raise FileNotFoundError(
+            f"{json_path} not found. Generate the dataset first: python run.py --stage dataset"
+        )
+    with open(json_path) as f:
+        return json.load(f)
 
-    colors = OBJECT_COLORS.get(obj_name, {})
-
-    for region_name, bbox in regions.items():
-        x1, y1, x2, y2 = bbox
-        base_color = colors.get(region_name, (150, 150, 150))
-        if augment:
-            # Color jitter
-            noise = [random.randint(-20, 20) for _ in range(3)]
-            color = tuple(int(np.clip(c + n, 0, 255))
-                          for c, n in zip(base_color, noise))
-        else:
-            color = base_color
-        draw.rectangle([x1, y1, x2, y2], fill=color, outline=(50, 50, 50), width=2)
-
-    if augment:
-        img = img.filter(ImageFilter.GaussianBlur(radius=random.uniform(0, 0.8)))
-
-    return img
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Dataset
-# ─────────────────────────────────────────────────────────────────────────────
 
 class GraspDataset(Dataset):
     """
-    Loads grasp records from JSON.
-    Returns: image tensor, grasp_point tensor, task_id, label, stability_score
+    Each item is a dict:
+        image        [3, S, S]  ImageNet-normalised
+        grasp_point  [2]        in [-1, 1] (pixel-centre convention)
+        task_id      long
+        label        float {0, 1}       — task-semantic correctness
+        stability    float [0, 1]       — task-independent stability target
+        physics      float [0, 1]       — physical plausibility target
+        + string metadata used for per-object / per-task / ranking metrics
     """
 
-    def __init__(self, json_path: str, objects_cfg: dict,
-                 img_size: int = 224, split: str = "train"):
+    def __init__(self, source, cfg: dict, split: str = "train",
+                 augment: Optional[bool] = None):
+        self.cfg = cfg
+        self.ds_cfg = cfg["dataset"]
+        self.split = split
+        self.img_size = int(self.ds_cfg["image_size"])
+        self.records = load_records(source) if isinstance(source, str) else list(source)
 
-        self.img_size    = img_size
-        self.split       = split
-        self.objects_cfg = objects_cfg
+        aug_cfg = self.ds_cfg.get("augmentation", {}) or {}
+        self.aug_cfg = aug_cfg
+        self.augment = (split == "train" and aug_cfg.get("enabled", True)) \
+            if augment is None else augment
 
-        with open(json_path) as f:
-            self.records = json.load(f)
-
-        self.is_train = (split == "train")
-
-        # ImageNet normalization — backbone is pretrained on ImageNet
-        self.normalize = T.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std= [0.229, 0.224, 0.225]
-        )
-
+        self.image_root = self.ds_cfg.get("image_root")
+        self.normalize = T.Normalize(IMAGENET_MEAN, IMAGENET_STD)
         self.to_tensor = T.ToTensor()
+        self._check_schema()
 
-        # Train augmentations (spatial only — no color jitter, preserves region semantics)
-        self.spatial_aug = T.Compose([
-            T.RandomHorizontalFlip(p=0.3),
-            T.RandomRotation(degrees=5),
-        ]) if self.is_train else None
+    # ── helpers ──────────────────────────────────────────────────────────────
+
+    def _real_image_path(self, rec: dict) -> Optional[str]:
+        if not self.image_root:
+            return None
+        for cand in (os.path.join(self.image_root, rec["image"]),
+                     os.path.join(self.image_root, rec["object_name"], rec["image"])):
+            if os.path.isfile(cand):
+                return cand
+        return None
+
+    def _check_schema(self):
+        if not self.records:
+            raise ValueError(f"Split {self.split!r} is empty.")
+        rec = self.records[0]
+        if "regions" not in rec and self._real_image_path(rec) is None:
+            raise ValueError(
+                "Records have no per-image `regions` and no real image was found. "
+                "This JSON was produced by an older generator — regenerate it with "
+                "`python run.py --stage dataset` (or set dataset.image_root)."
+            )
 
     def __len__(self):
         return len(self.records)
 
+    # ── main ─────────────────────────────────────────────────────────────────
+
     def __getitem__(self, idx):
         rec = self.records[idx]
-        obj_name  = rec["object_name"]
-        grasp_x   = rec["grasp_x"]
-        grasp_y   = rec["grasp_y"]
-        task_id   = rec["task_id"]
-        label     = rec["label"]
-        stab      = rec["stability_score"]
+        S = self.img_size
+        x, y = float(rec["grasp_x"]), float(rec["grasp_y"])
+        stab = float(rec["stability_score"])
+        phys = float(rec.get("physics_score", stab))  # legacy files: fall back to stability
 
-        # ── Image ──
-        regions = self.objects_cfg[obj_name]["regions"]
-        img = generate_synthetic_image(
-            obj_name, regions, self.img_size,
-            augment=self.is_train
-        )
-        img_tensor = self.to_tensor(img)            # [3, 224, 224], [0,1]
-        img_tensor = self.normalize(img_tensor)     # ImageNet normalized
+        real_path = self._real_image_path(rec)
+        if real_path is not None:
+            img = Image.open(real_path).convert("RGB")
+            w = rec.get("image_width", img.width)
+            h = rec.get("image_height", img.height)
+            x, y = x * S / w, y * S / h
+            img = img.resize((S, S), Image.BILINEAR)
+            if self.augment and random.random() < self.aug_cfg.get("flip_prob", 0.0):
+                img = img.transpose(Image.FLIP_LEFT_RIGHT)
+                x = S - 1 - x
+        else:
+            factor = S / float(rec.get("canvas_size", S))
+            regions = {k: [v * factor for v in b] for k, b in rec["regions"].items()}
+            x, y = x * factor, y * factor
 
-        # ── Grasp point encoding ──
-        # Normalize (x,y) to [-1, 1] — more stable than [0,1] for linear layers
-        gx = (grasp_x / self.img_size) * 2.0 - 1.0
-        gy = (grasp_y / self.img_size) * 2.0 - 1.0
-        grasp_point = torch.tensor([gx, gy], dtype=torch.float32)
+            if self.augment:
+                regions, (x, y) = self._augment_layout(regions, x, y)
+                stab, phys = compute_targets(x, y, rec["region"], regions, self.ds_cfg, S)
+            elif factor != 1.0:
+                stab, phys = compute_targets(x, y, rec["region"], regions, self.ds_cfg, S)
+
+            img = generate_synthetic_image(rec["object_name"], regions, S,
+                                           augment=self.augment, rng=random,
+                                           aug_cfg=self.aug_cfg)
+
+        img_t = self.normalize(self.to_tensor(img))
+        gx, gy = normalize_point(x, y, S)
 
         return {
-            "image":       img_tensor,
-            "grasp_point": grasp_point,
-            "task_id":     torch.tensor(task_id, dtype=torch.long),
-            "label":       torch.tensor(label,   dtype=torch.float32),
-            "stability":   torch.tensor(stab,    dtype=torch.float32),
-            # For logging
-            "object_name": obj_name,
-            "region":      rec["region"],
+            "image":       img_t,
+            "grasp_point": torch.tensor([gx, gy], dtype=torch.float32),
+            "task_id":     torch.tensor(int(rec["task_id"]), dtype=torch.long),
+            "label":       torch.tensor(float(rec["label"]), dtype=torch.float32),
+            "stability":   torch.tensor(stab, dtype=torch.float32),
+            "physics":     torch.tensor(phys, dtype=torch.float32),
+            "object_name": rec["object_name"],
+            "region":      rec.get("region", "unknown"),
             "task_name":   rec["task_name"],
+            "image_name":  rec["image"],
         }
 
+    def _augment_layout(self, regions: dict, x: float, y: float):
+        a = self.aug_cfg
+        S = self.img_size
+        ref_scale = S / float(self.ds_cfg["reference_size"])
+        flip = random.random() < a.get("flip_prob", 0.0)
+        lo, hi = a.get("scale", [1.0, 1.0])
+        s = random.uniform(lo, hi)
+        ms = a.get("max_shift", 0) * ref_scale
+        shift = (random.uniform(-ms, ms), random.uniform(-ms, ms))
+        s, shift = fit_transform(regions, [(x, y)], S, flip, s, shift)
+        new_regions, pts = affine_layout(regions, [(x, y)], S, flip, s, shift)
+        return new_regions, pts[0]
 
-def build_dataloaders(cfg: dict, data_dir: str = "data/") -> dict:
-    """Returns train/val/test DataLoaders."""
 
-    dataset_cfg = cfg["dataset"]
-    train_cfg   = cfg["training"]
-    objects_cfg = dataset_cfg["objects"]
-    img_size    = dataset_cfg["image_size"]
+def _worker_init_fn(worker_id: int):
+    seed = torch.initial_seed() % 2**32
+    random.seed(seed)
+    np.random.seed(seed)
+
+
+def build_dataloaders(cfg: dict, data_dir: Optional[str] = None,
+                      splits=("train", "val", "test"), verbose: bool = True) -> dict:
+    """Returns {split: DataLoader}."""
+    data_dir = data_dir or cfg["paths"]["data_dir"]
+    train_cfg = cfg["training"]
+    use_cuda = torch.cuda.is_available() and str(cfg["project"].get("device", "auto")) != "cpu"
 
     loaders = {}
-    for split in ["train", "val", "test"]:
-        json_path = os.path.join(data_dir, f"{split}.json")
-        if not os.path.exists(json_path):
-            raise FileNotFoundError(
-                f"{json_path} not found. Run dataset/generate_dataset.py first."
-            )
-
-        ds = GraspDataset(json_path, objects_cfg, img_size, split)
-
+    for split in splits:
+        ds = GraspDataset(os.path.join(data_dir, f"{split}.json"), cfg, split)
+        g = torch.Generator()
+        g.manual_seed(int(cfg["project"]["seed"]))
+        nw = int(train_cfg.get("num_workers", 0))
         loaders[split] = DataLoader(
             ds,
-            batch_size  = train_cfg["batch_size"],
-            shuffle     = (split == "train"),
-            num_workers = train_cfg["num_workers"],
-            pin_memory  = train_cfg.get("pin_memory", True),
-            drop_last   = (split == "train"),
+            batch_size=int(train_cfg["batch_size"]),
+            shuffle=(split == "train"),
+            num_workers=nw,
+            pin_memory=bool(train_cfg.get("pin_memory", True)) and use_cuda,
+            drop_last=(split == "train" and len(ds) > int(train_cfg["batch_size"])),
+            worker_init_fn=_worker_init_fn,
+            generator=g,
+            persistent_workers=nw > 0,
         )
 
-    print(f"DataLoaders built:")
-    for k, v in loaders.items():
-        print(f"  {k}: {len(v.dataset)} samples, {len(v)} batches")
-
+    if verbose:
+        print("DataLoaders built:")
+        for k, v in loaders.items():
+            print(f"  {k:<5}: {len(v.dataset):6d} samples, {len(v):4d} batches")
     return loaders

@@ -1,21 +1,19 @@
-# Data — too large for GitHub
+# Generated dataset (re-create with: python run.py --stage dataset)
 data/
 grasp_dataset/
 
-# Training outputs
+# Training / evaluation outputs
 checkpoints/
 runs/
-evaluate/*.png
-evaluate/results.json
-
-# Tune outputs
-tune/best_params_*.json
+outputs/
 
 # Python
 __pycache__/
 *.pyc
 .venv/
+venv/
 *.egg-info/
+.pytest_cache/
 
-# Colab
+# Colab / Jupyter
 .ipynb_checkpoints/

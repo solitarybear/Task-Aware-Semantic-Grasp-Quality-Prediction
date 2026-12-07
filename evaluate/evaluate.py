@@ -1,227 +1,245 @@
 """
-Evaluation script.
-Loads both checkpoints, runs test set evaluation, prints comparison table.
-Run: python evaluate/evaluate.py
+Evaluation: loads the trained checkpoints, evaluates them on the test split,
+prints a Baseline-vs-Physics comparison and writes plots, results.json and a
+Markdown report to <output_dir>/eval/.
+
+Run: python run.py --stage eval      (or python -m evaluate.evaluate)
 """
 
-import sys, os
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import json
-import yaml
-import torch
-import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
+import torch
 
 from dataset.dataloader import build_dataloaders
-from models.baseline    import ResNetFiLM
-from models.physics     import ResNetFiLMPhysics
-from losses.losses      import BaselineLoss, PhysicsLoss
-from train.trainer      import Trainer
-from utils.metrics      import (
-    compute_classification_metrics,
-    compute_regression_metrics,
-    compute_task_breakdown,
-    compute_object_breakdown,
-    grasp_quality_score
-)
-from utils.visualization import (
-    plot_confusion_matrix,
-    plot_calibration_curve,
-    plot_gqs_distribution,
-    plot_per_object_accuracy
-)
+from models import build_model
+from train.trainer import load_checkpoint
+from utils.common import load_config, resolve_device, to_builtin
+from utils.metrics import (compute_classification_metrics, compute_gqs,
+                           compute_object_breakdown, compute_ranking_metrics,
+                           compute_region_breakdown, compute_regression_metrics,
+                           compute_task_breakdown)
+from utils.visualization import (plot_calibration_curve, plot_confusion_matrix,
+                                 plot_gqs_distribution, plot_model_comparison,
+                                 plot_per_object_accuracy)
+
+MODEL_LABELS = {"baseline": "Baseline", "physics": "Physics"}
 
 
-def load_checkpoint(ckpt_path: str):
-    return torch.load(ckpt_path, map_location="cpu")
-
-
-def evaluate_model(model, loaders, cfg, is_physics, device):
-    """Run full test set inference, collect all outputs."""
+@torch.no_grad()
+def collect_predictions(model, loader, device) -> dict:
     model.eval()
-    loader = loaders["test"]
+    keys = ("labels", "probs", "stab_t", "stab_p", "phys_t", "phys_p")
+    acc = {k: [] for k in keys}
+    meta = {"tasks": [], "objects": [], "regions": [], "images": []}
+    for batch in loader:
+        out = model(batch["image"].to(device), batch["task_id"].to(device),
+                    batch["grasp_point"].to(device))
+        acc["labels"].append(batch["label"].numpy())
+        acc["stab_t"].append(batch["stability"].numpy())
+        acc["phys_t"].append(batch["physics"].numpy())
+        acc["probs"].append(torch.sigmoid(out["logit_cls"]).cpu().view(-1).numpy())
+        acc["stab_p"].append(torch.sigmoid(out["pred_stab"]).cpu().view(-1).numpy())
+        if "pred_physics" in out:
+            acc["phys_p"].append(torch.sigmoid(out["pred_physics"]).cpu().view(-1).numpy())
+        meta["tasks"] += list(batch["task_name"])
+        meta["objects"] += list(batch["object_name"])
+        meta["regions"] += list(batch["region"])
+        meta["images"] += list(batch["image_name"])
+    res = {k: (np.concatenate(v) if v else None) for k, v in acc.items()}
+    res.update(meta)
+    return res
 
-    all_labels, all_probs, all_stab_t, all_stab_p = [], [], [], []
-    all_physics_p = []
-    all_tasks, all_objects = [], []
 
-    with torch.no_grad():
-        for batch in loader:
-            image       = batch["image"].to(device)
-            task_id     = batch["task_id"].to(device)
-            grasp_point = batch["grasp_point"].to(device)
-            label       = batch["label"].numpy()
-            stability   = batch["stability"].numpy()
-
-            if is_physics:
-                logit_cls, pred_stab, pred_physics = model(image, task_id, grasp_point)
-                all_physics_p.extend(torch.sigmoid(pred_physics).cpu().numpy().flatten())
-            else:
-                logit_cls, pred_stab = model(image, task_id, grasp_point)
-
-            probs  = torch.sigmoid(logit_cls).cpu().numpy().flatten()
-            stabp  = torch.sigmoid(pred_stab).cpu().numpy().flatten()
-
-            all_labels.extend(label.tolist())
-            all_probs.extend(probs.tolist())
-            all_stab_t.extend(stability.tolist())
-            all_stab_p.extend(stabp.tolist())
-            all_tasks.extend(batch["task_name"])
-            all_objects.extend(batch["object_name"])
-
-    labels   = np.array(all_labels)
-    probs    = np.array(all_probs)
-    stab_t   = np.array(all_stab_t)
-    stab_p   = np.array(all_stab_p)
-    phys_p   = np.array(all_physics_p) if all_physics_p else None
-
-    cls_m  = compute_classification_metrics(labels, probs)
-    reg_m  = compute_regression_metrics(stab_t, stab_p)
-    task_m = compute_task_breakdown(labels, probs, all_tasks)
-    obj_m  = compute_object_breakdown(labels, probs, all_objects)
-
-    return {
-        "cls":     cls_m,
-        "reg":     reg_m,
-        "task":    task_m,
-        "obj":     obj_m,
-        "labels":  labels,
-        "probs":   probs,
-        "stab_t":  stab_t,
-        "stab_p":  stab_p,
-        "phys_p":  phys_p,
-        "tasks":   all_tasks,
-        "objects": all_objects,
+def compute_all_metrics(pred: dict, inf_cfg: dict) -> dict:
+    labels, probs = pred["labels"], pred["probs"]
+    gqs = compute_gqs(probs, pred["stab_p"], pred["phys_p"], inf_cfg)
+    groups = [f"{i}|{t}" for i, t in zip(pred["images"], pred["tasks"])]
+    out = {
+        "cls": compute_classification_metrics(labels, probs),
+        "reg": compute_regression_metrics(pred["stab_t"], pred["stab_p"]),
+        "phys": (compute_regression_metrics(pred["phys_t"], pred["phys_p"])
+                 if pred["phys_p"] is not None else None),
+        "rank": {**compute_ranking_metrics(labels, gqs, groups, "gqs_"),
+                 **compute_ranking_metrics(labels, probs, groups, "sem_")},
+        "task": compute_task_breakdown(labels, probs, pred["tasks"]),
+        "obj": compute_object_breakdown(labels, probs, pred["objects"]),
+        "region": compute_region_breakdown(labels, probs, pred["regions"]),
     }
+    out["gqs"] = gqs
+    return out
 
 
-def print_comparison_table(baseline_r: dict, physics_r: dict):
-    metrics = [
-        ("Accuracy",    "cls",  "accuracy"),
-        ("Precision",   "cls",  "precision"),
-        ("Recall",      "cls",  "recall"),
-        ("F1 Score",    "cls",  "f1"),
-        ("AUROC",       "cls",  "auroc"),
-        ("MSE (stab)",  "reg",  "mse"),
-        ("MAE (stab)",  "reg",  "mae"),
-        ("Spearman ρ",  "reg",  "spearman"),
-    ]
+def evaluate_checkpoint(ckpt_path: str, cfg: dict, data_dir: str, device,
+                        split: str = "test") -> dict:
+    ckpt = load_checkpoint(ckpt_path)
+    model_type = ckpt.get("model_type") or ("physics" if "physics" in ckpt_path else "baseline")
+    train_cfg = ckpt["config"]
+    # Architecture comes from the checkpoint; data/inference settings from the current config,
+    # except image_size, which must match what the network was trained on.
+    eval_cfg = json.loads(json.dumps(cfg))
+    eval_cfg["model"] = train_cfg["model"]
+    eval_cfg["dataset"]["image_size"] = train_cfg["dataset"]["image_size"]
+    model = build_model(eval_cfg, model_type, pretrained=False)
+    model.load_state_dict(ckpt["state_dict"])
+    model.to(device)
 
-    print("\n" + "=" * 65)
-    print(f"  {'Metric':<25} {'Baseline':>15} {'Physics':>15}  {'Δ':>6}")
-    print("=" * 65)
-    for name, group, key in metrics:
-        b = baseline_r[group][key]
-        p = physics_r[group][key]
-        delta = p - b
-        arrow = "↑" if delta > 0 else "↓"
-        print(f"  {name:<25} {b:>15.4f} {p:>15.4f}  {arrow}{abs(delta):.4f}")
-    print("=" * 65)
-
-    # Per-task breakdown
-    print("\n── Per-Task Accuracy ──")
-    all_tasks = set(list(baseline_r["task"].keys()) + list(physics_r["task"].keys()))
-    for t in sorted(all_tasks):
-        b = baseline_r["task"].get(t, 0)
-        p = physics_r["task"].get(t, 0)
-        print(f"  {t:<20} Baseline: {b:.4f}  Physics: {p:.4f}")
-
-    # Per-object breakdown
-    print("\n── Per-Object Accuracy ──")
-    all_objs = set(list(baseline_r["obj"].keys()) + list(physics_r["obj"].keys()))
-    for o in sorted(all_objs):
-        b = baseline_r["obj"].get(o, 0)
-        p = physics_r["obj"].get(o, 0)
-        print(f"  {o:<20} Baseline: {b:.4f}  Physics: {p:.4f}")
+    loader = build_dataloaders(eval_cfg, data_dir, splits=(split,), verbose=False)[split]
+    pred = collect_predictions(model, loader, device)
+    metrics = compute_all_metrics(pred, cfg["inference"])
+    return {"model_type": model_type, "epoch": ckpt.get("epoch"), "pred": pred, **metrics}
 
 
-def save_comparison_plots(baseline_r: dict, physics_r: dict, out_dir: str = "evaluate/"):
+# ─────────────────────────────────────────────────────────────────────────────
+# Reporting
+# ─────────────────────────────────────────────────────────────────────────────
+
+SUMMARY_ROWS = [
+    ("Accuracy", "cls", "accuracy", True),
+    ("Precision", "cls", "precision", True),
+    ("Recall", "cls", "recall", True),
+    ("F1", "cls", "f1", True),
+    ("AUROC", "cls", "auroc", True),
+    ("Avg. precision", "cls", "avg_precision", True),
+    ("Brier ↓", "cls", "brier", False),
+    ("ECE ↓", "cls", "ece", False),
+    ("Stability MSE ↓", "reg", "mse", False),
+    ("Stability Spearman", "reg", "spearman", True),
+    ("Top-1 grasp (GQS)", "rank", "gqs_top1_success", True),
+    ("Ranking mAP (GQS)", "rank", "gqs_mean_ap", True),
+    ("Top-1 grasp (semantic)", "rank", "sem_top1_success", True),
+]
+
+
+def summary_table(results: dict) -> list[tuple]:
+    rows = []
+    for name, group, key, higher in SUMMARY_ROWS:
+        rows.append((name, [results[m][group].get(key, float("nan")) for m in results], higher))
+    if any(results[m]["phys"] for m in results):
+        for label, key, higher in (("Physics MSE ↓", "mse", False),
+                                   ("Physics Spearman", "spearman", True)):
+            rows.append((label, [results[m]["phys"][key] if results[m]["phys"] else float("nan")
+                                 for m in results], higher))
+    return rows
+
+
+def print_comparison_table(results: dict) -> str:
+    names = [MODEL_LABELS.get(m, m) for m in results]
+    lines = ["", "=" * (30 + 14 * len(names) + 10),
+             f"  {'Metric':<26}" + "".join(f"{n:>14}" for n in names)
+             + ("     Δ(P−B)" if len(names) == 2 else ""),
+             "=" * (30 + 14 * len(names) + 10)]
+    for label, vals, higher in summary_table(results):
+        line = f"  {label:<26}" + "".join(f"{v:>14.4f}" for v in vals)
+        if len(vals) == 2 and vals[0] == vals[0] and vals[1] == vals[1]:
+            d = vals[1] - vals[0]
+            better = (d > 0) == higher if abs(d) > 1e-9 else None
+            mark = "" if better is None else (" ✓" if better else " ✗")
+            line += f"   {d:+.4f}{mark}"
+        lines.append(line)
+    lines.append("=" * (30 + 14 * len(names) + 10))
+    for title, group in (("Per-task accuracy", "task"), ("Per-object accuracy", "obj"),
+                         ("Per-region accuracy", "region")):
+        lines.append(f"\n── {title} ──")
+        keys = sorted(set().union(*[results[m][group].keys() for m in results]))
+        for k in keys:
+            lines.append(f"  {k.split('_acc_')[-1]:<20}" + "".join(
+                f"  {MODEL_LABELS.get(m, m)}: {results[m][group].get(k, float('nan')):.4f}"
+                for m in results))
+    text = "\n".join(lines)
+    print(text)
+    return text
+
+
+def save_plots(results: dict, out_dir: str, thresholds: dict | None = None) -> None:
     os.makedirs(out_dir, exist_ok=True)
-    inf_alpha = 0.60
-
-    for model_name, r in [("Baseline", baseline_r), ("Physics", physics_r)]:
-        preds = (r["probs"] >= 0.5).astype(int)
-
-        cm_fig  = plot_confusion_matrix(r["labels"], preds, f"{model_name} — Confusion Matrix")
-        cal_fig = plot_calibration_curve(r["labels"], r["probs"], f"{model_name} — Calibration")
-        obj_fig = plot_per_object_accuracy(r["obj"], f"{model_name} — Per-Object Accuracy")
-
-        gqs = inf_alpha * r["probs"] + (1 - inf_alpha) * r["stab_p"]
-        gqs_fig = plot_gqs_distribution(gqs, r["labels"], f"{model_name} — GQS Distribution")
-
-        for fig, name in [(cm_fig,  "confusion"), (cal_fig, "calibration"),
-                          (obj_fig, "per_object"), (gqs_fig, "gqs_dist")]:
-            fig.savefig(os.path.join(out_dir, f"{model_name.lower()}_{name}.png"), dpi=150)
+    for m, r in results.items():
+        name = MODEL_LABELS.get(m, m)
+        labels, probs = r["pred"]["labels"], r["pred"]["probs"]
+        figs = {
+            "confusion": plot_confusion_matrix(labels, (probs >= 0.5).astype(int),
+                                               f"{name} — confusion matrix"),
+            "calibration": plot_calibration_curve(labels, probs, f"{name} — calibration"),
+            "per_object": plot_per_object_accuracy(r["obj"], f"{name} — per-object accuracy"),
+            "gqs_dist": plot_gqs_distribution(r["gqs"], labels, f"{name} — GQS distribution",
+                                              thresholds),
+        }
+        for tag, fig in figs.items():
+            fig.savefig(os.path.join(out_dir, f"{m}_{tag}.png"), dpi=130)
             plt.close(fig)
 
-    # Side-by-side bar chart comparison
-    metrics_to_plot = ["accuracy", "f1", "auroc"]
-    b_vals = [baseline_r["cls"][m] for m in metrics_to_plot]
-    p_vals = [physics_r["cls"][m]  for m in metrics_to_plot]
-
-    x = np.arange(len(metrics_to_plot))
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.bar(x - 0.2, b_vals, 0.4, label="Baseline", color="#4C72B0")
-    ax.bar(x + 0.2, p_vals, 0.4, label="Physics",  color="#DD8452")
-    ax.set_xticks(x)
-    ax.set_xticklabels([m.upper() for m in metrics_to_plot])
-    ax.set_ylim(0, 1.1)
-    ax.set_title("Baseline vs Physics — Classification Metrics")
-    ax.legend()
-    for i, (b, p) in enumerate(zip(b_vals, p_vals)):
-        ax.text(i - 0.2, b + 0.01, f"{b:.3f}", ha="center", fontsize=8)
-        ax.text(i + 0.2, p + 0.01, f"{p:.3f}", ha="center", fontsize=8)
-    plt.tight_layout()
-    fig.savefig(os.path.join(out_dir, "comparison_bar.png"), dpi=150)
-    plt.close(fig)
-
+    if len(results) >= 1:
+        comp = {MODEL_LABELS.get(m, m): {**r["cls"], **r["rank"]} for m, r in results.items()}
+        fig = plot_model_comparison(comp, ["accuracy", "f1", "auroc", "avg_precision",
+                                           "gqs_top1_success", "gqs_mean_ap"],
+                                    "Test metrics")
+        fig.savefig(os.path.join(out_dir, "comparison_bar.png"), dpi=130)
+        plt.close(fig)
     print(f"\nPlots saved to {out_dir}")
 
 
-def run_evaluation(cfg_path: str = "config/config.yaml", data_dir: str = "data/"):
-    with open(cfg_path) as f:
-        cfg = yaml.safe_load(f)
+def write_markdown_report(results: dict, path: str) -> None:
+    names = [MODEL_LABELS.get(m, m) for m in results]
+    lines = ["# Test-set evaluation", "",
+             "| Metric | " + " | ".join(names) + " |",
+             "|---|" + "---:|" * len(names)]
+    for label, vals, _ in summary_table(results):
+        lines.append(f"| {label} | " + " | ".join(f"{v:.4f}" for v in vals) + " |")
+    lines += ["", "Checkpoint epochs: " + ", ".join(
+        f"{MODEL_LABELS.get(m, m)} = {r['epoch']}" for m, r in results.items()), ""]
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    loaders = build_dataloaders(cfg, data_dir)
+
+def run_evaluation(cfg: dict | str = "config/config.yaml", data_dir: str | None = None,
+                   models=("baseline", "physics"), split: str = "test") -> dict:
+    if isinstance(cfg, str):
+        cfg = load_config(cfg)
+    data_dir = data_dir or cfg["paths"]["data_dir"]
+    device = resolve_device(cfg["project"].get("device", "auto"))
+    out_dir = os.path.join(cfg["paths"]["output_dir"], "eval")
 
     results = {}
-    for model_type, is_physics in [("baseline", False), ("physics", True)]:
-        ckpt_path = f"checkpoints/{model_type}/best_model.pt"
+    for m in models:
+        ckpt_path = os.path.join(cfg["paths"]["checkpoint_dir"], m, "best_model.pt")
         if not os.path.exists(ckpt_path):
-            print(f"No checkpoint for {model_type} at {ckpt_path}. Skipping.")
+            print(f"No checkpoint for {m} at {ckpt_path} — skipping (train it first).")
             continue
+        print(f"Evaluating {m} on {split} …")
+        results[m] = evaluate_checkpoint(ckpt_path, cfg, data_dir, device, split)
 
-        ckpt = load_checkpoint(ckpt_path)
-        if model_type == "baseline":
-            model = ResNetFiLM(cfg)
-        else:
-            model = ResNetFiLMPhysics(cfg)
+    if not results:
+        print("Nothing to evaluate.")
+        return {}
 
-        model.load_state_dict(ckpt["state_dict"])
-        model.to(device)
+    print_comparison_table(results)
+    save_plots(results, out_dir, cfg["inference"].get("thresholds"))
+    write_markdown_report(results, os.path.join(out_dir, "report.md"))
 
-        print(f"\nEvaluating {model_type}...")
-        r = evaluate_model(model, loaders, cfg, is_physics, device)
-        results[model_type] = r
-
-    if "baseline" in results and "physics" in results:
-        print_comparison_table(results["baseline"], results["physics"])
-        save_comparison_plots(results["baseline"], results["physics"])
-
-    # Save numerical results
-    save_path = "evaluate/results.json"
-    serializable = {}
-    for m, r in results.items():
-        serializable[m] = {k: v for k, v in r.items()
-                           if not isinstance(v, np.ndarray)}
-    with open(save_path, "w") as f:
-        json.dump(serializable, f, indent=2, default=str)
-    print(f"Results saved to {save_path}")
+    serializable = {m: {k: v for k, v in r.items() if k not in ("pred", "gqs")}
+                    for m, r in results.items()}
+    with open(os.path.join(out_dir, "results.json"), "w") as f:
+        json.dump(to_builtin(serializable), f, indent=2)
+    print(f"Results saved to {os.path.join(out_dir, 'results.json')}")
+    return results
 
 
 if __name__ == "__main__":
-    run_evaluation()
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", default="config/config.yaml")
+    p.add_argument("--profile", default=None)
+    p.add_argument("--data_dir", default=None)
+    p.add_argument("--split", default="test", choices=["val", "test"])
+    p.add_argument("--set", dest="overrides", action="append", default=[])
+    a = p.parse_args()
+    run_evaluation(load_config(a.config, a.profile, a.overrides), a.data_dir, split=a.split)

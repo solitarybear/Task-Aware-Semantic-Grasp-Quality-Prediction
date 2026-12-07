@@ -1,14 +1,38 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# SemGrasp-Minor — Task-Aware Semantic Grasp Quality Prediction
+# Every hyperparameter lives here. Override any value from the CLI with
+#   python run.py ... --set training.epochs=10 --set model.backbone=resnet18
+# or apply a named profile (see `profiles:` at the bottom) with --profile cpu
+# ─────────────────────────────────────────────────────────────────────────────
+
 project:
   name: "SemGrasp-Minor"
   seed: 42
-  device: "cuda"  # auto-falls to cpu if unavailable
+  device: "auto"          # auto | cuda | mps | cpu   (auto: cuda → mps → cpu)
+
+paths:
+  data_dir:       "data/"
+  checkpoint_dir: "checkpoints/"
+  runs_dir:       "runs/"          # TensorBoard + text logs
+  output_dir:     "outputs/"       # evaluation plots/reports, demo images, tuning results
 
 dataset:
+  # All box coordinates below are [x1, y1, x2, y2] in a reference canvas of
+  # `reference_size` pixels. They are rescaled automatically to `image_size`.
+  reference_size: 224
+  image_size: 224
+
+  # Optional folder with real photos. If `<image_root>/<image>` (or
+  # `<image_root>/<object>/<image>`) exists it is used instead of the procedural
+  # rendering. Grasp coordinates in the JSON must then be given in the photo's
+  # pixel frame together with `image_width` / `image_height` fields.
+  image_root: null
+
   objects:
     mug:
       images: ["mug_1.jpg", "mug_2.jpg", "mug_3.jpg", "mug_4.jpg", "mug_5.jpg"]
       regions:
-        handle: [13, 64, 61, 155]    # representative — mug_1 coords
+        handle: [13, 64, 61, 155]
         body:   [60, 60, 161, 178]
       tasks:
         use:      {correct_region: "handle", action: "pour",  task_id: 0}
@@ -17,7 +41,7 @@ dataset:
     knife:
       images: ["knife_1.jpg", "knife_2.jpg", "knife_3.jpg", "knife_4.jpg", "knife_5.jpg"]
       regions:
-        handle: [108, 78, 212, 153]  # representative — knife_1 coords
+        handle: [108, 78, 212, 153]
         blade:  [8,   78, 109, 147]
       tasks:
         use:      {correct_region: "handle", action: "cut",   task_id: 0}
@@ -26,7 +50,7 @@ dataset:
     glass:
       images: ["glass_1.jpg", "glass_2.jpg", "glass_3.jpg", "glass_4.jpg", "glass_5.jpg"]
       regions:
-        body:   [8,  77,  72, 182]   # representative — glass_1 coords
+        body:   [8,  77,  72, 182]
         handle: [75, 62, 182, 210]
       tasks:
         use:      {correct_region: "body",   action: "drink", task_id: 0}
@@ -35,7 +59,7 @@ dataset:
     hammer:
       images: ["hammer_1.jpg", "hammer_2.jpg", "hammer_3.jpg", "hammer_4.jpg", "hammer_5.jpg"]
       regions:
-        handle: [95,  72, 126, 208]  # representative — hammer_1 coords
+        handle: [95,  72, 126, 208]
         head:   [33,  16, 187,  74]
       tasks:
         use:      {correct_region: "handle", action: "hit",   task_id: 0}
@@ -44,12 +68,26 @@ dataset:
     pan:
       images: ["pan_1.jpg", "pan_2.jpg", "pan_3.jpg", "pan_4.jpg", "pan_5.jpg"]
       regions:
-        handle: [143, 79, 211,  99]  # representative — pan_1 coords
+        handle: [143, 79, 211,  99]
         body:   [14,  86, 134, 142]
       tasks:
         use:      {correct_region: "handle", action: "cook",  task_id: 0}
         handover: {correct_region: "body",   action: "pass",  task_id: 1}
 
+  # ── Sampling ──
+  num_samples_per_cell: 500     # points per (object, region, task) cell
+  num_outside_per_task: 75      # off-object negatives per (object, task)
+  outside_margin: 4             # outside points keep this distance (ref px) from every region
+
+  # ── Layout variants ──
+  # Each image name of an object is a different layout of that object: the first
+  # one uses the boxes above verbatim, the others are scaled / shifted / mirrored.
+  layout_variation:
+    scale:      [0.85, 1.10]
+    max_shift:  24              # ref px
+    flip_prob:  0.5
+
+  # ── Regression targets (task independent ⇒ no label leakage) ──
   region_stability_prior:
     handle:  0.85
     body:    0.75
@@ -57,56 +95,91 @@ dataset:
     head:    0.60
     outside: 0.50
 
-  split: {train: 0.80, val: 0.10, test: 0.10}
-  image_size: 224
+  # Physics plausibility target (see dataset/geometry.py::physics_score):
+  # torque about the centre of mass + slip margin to the region edge + aperture fit.
+  physics:
+    region_density: {handle: 1.0, body: 1.0, blade: 1.5, head: 3.0}
+    gripper_max_aperture: 60    # ref px — wider parts cannot be enclosed by the gripper
+    w_torque: 0.5
+    w_edge:   0.5
+
+  split:
+    strategy: "stratified"      # stratified (per object/region/task cell) | image_holdout
+    train: 0.80
+    val:   0.10
+    test:  0.10
+    # image_holdout only: indices (0-based) of each object's `images` list held out
+    holdout_val:  [3]
+    holdout_test: [4]
+
+  augmentation:
+    enabled: true               # train split only
+    flip_prob:   0.5            # flips image *and* grasp point
+    scale:       [0.92, 1.08]
+    max_shift:   12             # ref px
+    color_jitter: 20            # ± per channel
+    blur_max:    0.8
+    noise_std:   4.0
 
 training:
   epochs: 60
   batch_size: 32
   num_workers: 4
-  pin_memory: true
+  pin_memory: true              # only used on CUDA
   early_stopping_patience: 10
   grad_clip: 1.0
-  warmup_epochs: 5
-
-  # Physics model: delay physics loss by N epochs
-  physics_warmup_epochs: 5
+  warmup_epochs: 3              # linear LR warm-up
+  physics_warmup_epochs: 5      # physics losses switch on after this many epochs
+  monitor: "val_loss"           # val_loss | val_auroc | val_f1 | val_accuracy
+  amp: true                     # mixed precision (CUDA only)
+  log_figures_every: 10         # TensorBoard figures every N epochs (0 = never)
+  progress_bar: false
 
 optimizer:
-  name: "adamw"
+  name: "adamw"                 # adamw | adam | sgd
   lr: 1.0e-4
   weight_decay: 1.0e-4
+  backbone_lr_mult: 0.1         # backbone LR = lr × this, once unfrozen
 
 scheduler:
-  name: "cosine"          # cosine | step | plateau
-  T_max: 60
+  name: "cosine"                # cosine | step | plateau | none
+  T_max: null                   # null ⇒ epochs − warmup_epochs
   eta_min: 1.0e-6
+  step_size: 20
+  gamma: 0.5
 
 losses:
   baseline:
-    lambda_reg: 0.5       # weight on regression loss
+    lambda_reg: 0.5             # weight on stability regression
 
   physics:
     lambda_reg: 0.5
-    lambda_physics: 0.4   # total physics loss weight
-    lambda_consist: 0.4   # within physics: consistency
-    lambda_rank: 0.3      # within physics: ranking
-    lambda_region: 0.3    # within physics: region margin
+    lambda_physics: 0.4         # total physics loss weight
+    lambda_consist: 0.4         # physics head ↔ physics target
+    lambda_rank: 0.3            # positive grasps ranked above negatives
+    lambda_region: 0.3          # positive > pos_margin, negative < neg_margin
     rank_margin: 0.10
-    pos_margin: 0.60      # positive samples must score above this
-    neg_margin: 0.40      # negative samples must score below this
+    pos_margin: 0.60
+    neg_margin: 0.40
 
 model:
+  backbone: "resnet50"          # resnet18 | resnet34 | resnet50
+  pretrained: true              # ImageNet weights (downloaded by torchvision)
+  freeze_backbone_epochs: 5     # backbone frozen (incl. BatchNorm stats) for N epochs
+  local_features: true          # sample feature maps at the grasp point (false = global-only ablation)
+  visual_dim: 256               # projection size of the global / local visual features
+  point_fourier_freqs: 6        # Fourier features of (x, y)
+  point_embed_dim: 64
   task_embed_dim: 64
-  backbone: "resnet50"    # resnet50 | resnet34
-  freeze_backbone_epochs: 5   # freeze backbone for first N epochs
   trunk_dims: [512, 128]
   dropout: 0.3
+  physics_head_dim: 64
 
 inference:
-  alpha: 0.60             # GQS semantic weight
-  beta: 0.25             # GQS stability weight
-  gamma: 0.15            # GQS physics weight (physics model only)
+  alpha: 0.60                   # GQS semantic weight
+  beta:  0.25                   # GQS stability weight
+  gamma: 0.15                   # GQS physics weight (physics model only)
+  # Baseline GQS uses alpha and beta only; weights are re-normalised to sum to 1.
   thresholds:
     excellent:   80
     acceptable:  60
@@ -114,9 +187,11 @@ inference:
 
 hyperparameter_tune:
   n_trials: 30
-  timeout: 3600           # seconds
-  sampler: "tpe"
-  pruner: "median"
+  timeout: 3600                 # seconds
+  trial_epochs: 15
+  trial_patience: 5
+  sampler: "tpe"                # tpe | random
+  pruner: "median"              # median | none
   search_space:
     lr:              [1.0e-5, 1.0e-3]
     weight_decay:    [1.0e-5, 1.0e-3]
@@ -125,3 +200,25 @@ hyperparameter_tune:
     lambda_physics:  [0.1, 0.8]
     batch_size:      [16, 32, 64]
     task_embed_dim:  [32, 64, 128]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Profiles — partial configs merged on top of the above with --profile <name>
+# ─────────────────────────────────────────────────────────────────────────────
+profiles:
+  # A few-minute end-to-end check of the whole pipeline (no downloads).
+  smoke:
+    dataset:   {num_samples_per_cell: 20, num_outside_per_task: 6, image_size: 96}
+    training:  {epochs: 2, batch_size: 16, num_workers: 0, physics_warmup_epochs: 1,
+                warmup_epochs: 0, log_figures_every: 1}
+    model:     {backbone: "resnet18", pretrained: false, freeze_backbone_epochs: 0,
+                trunk_dims: [128, 64], visual_dim: 64}
+    hyperparameter_tune: {n_trials: 2, trial_epochs: 1}
+
+  # Laptop-CPU training that still learns the task well.
+  cpu:
+    dataset:   {num_samples_per_cell: 150, num_outside_per_task: 30, image_size: 128}
+    training:  {epochs: 12, batch_size: 32, num_workers: 4, physics_warmup_epochs: 3,
+                warmup_epochs: 1, early_stopping_patience: 5, log_figures_every: 4}
+    optimizer: {lr: 1.0e-3, backbone_lr_mult: 1.0}
+    model:     {backbone: "resnet18", pretrained: false, freeze_backbone_epochs: 0,
+                visual_dim: 128}
