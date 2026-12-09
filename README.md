@@ -337,9 +337,31 @@ model, ~2.1 h for the whole notebook. Single runs, seed 42.
   re-estimated its statistics on only 25 synthetic images. Pretrained backbones now keep their
   ImageNet BN statistics (the weights still fine-tune); the numbers above are from after that fix.
 
-### Not run yet
+### Real photos
 
-A test on real phone photos (section 7 above).
+25 real photos from the web (5 per object: mugs, knives, glasses incl. beer mugs and wine glasses,
+hammers, pans), 224 px, with one hand-drawn box per part. `tools.real_photos` sampled 1,400
+labelled points (43 % positive), scored for both tasks. Evaluated with the CPU-profile checkpoints
+above, without any training on real images (section 7).
+
+| Test metric | Baseline | Physics |
+|---|---:|---:|
+| Accuracy | 0.551 | 0.569 |
+| F1 | 0.532 | 0.552 |
+| AUROC | 0.581 | 0.596 |
+| ECE ↓ | 0.415 | 0.403 |
+| Top-1 grasp success (GQS) | 0.50 | 0.54 |
+| Top-1 grasp success (semantic only) | 0.40 | 0.54 |
+
+* The synthetic-only models don't transfer: accuracy is at the level of always answering
+  "bad grasp" (0.571), and AUROC is only slightly above 0.5. Points off the object are still mostly
+  rejected (0.80–0.82), but on the object itself the models can't tell the parts apart (blade
+  0.12–0.18, head 0.33–0.40).
+* The cause is the domain gap: the models learnt flat drawn shapes at fixed places, while
+  real photos have textures, backgrounds, reflections and objects in any position and size.
+  Closing it needs real training images (`--split 0.6,0.2,0.2` to fine-tune on part of the photos)
+  or a pretrained backbone with much more varied synthetic data.
+* Small test set (25 photos, single run): treat these numbers as a rough indication.
 
 ---
 
