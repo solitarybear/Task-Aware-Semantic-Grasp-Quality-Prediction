@@ -300,13 +300,46 @@ the phrasings used in training, and with paraphrases the model never saw.
   bag-of-words model's was epoch 12. That may account for part of its lower accuracy on seen
   phrasings. These are single runs (seed 42).
 
+### Full configuration on a GPU
+
+[`notebooks/full_gpu_run.ipynb`](notebooks/full_gpu_run.ipynb) on one Kaggle T4: ImageNet
+ResNet-50, 224 px, 10,750 samples, up to 60 epochs with early stopping, mixed precision.
+Test sets: 1,080 samples (stratified) / 2,164 samples (image holdout). About 12–34 min per
+model, ~2.1 h for the whole notebook. Single runs, seed 42.
+
+| Test metric | Stratified split<br>Baseline | Stratified split<br>Physics | Unseen layouts<br>Baseline | Unseen layouts<br>Physics |
+|---|---:|---:|---:|---:|
+| Accuracy | 0.996 | 0.996 | 0.980 | **0.995** |
+| F1 | 0.996 | 0.996 | 0.978 | **0.994** |
+| AUROC | 1.000 | 1.000 | 0.998 | 0.999 |
+| ECE ↓ | 0.003 | 0.004 | 0.017 | **0.005** |
+| Stability MSE ↓ / Spearman | 0.0009 / 0.97 | 0.0006 / 0.98 | 0.0022 / 0.93 | 0.0015 / 0.94 |
+| Physics MSE ↓ / Spearman | — | 0.002 / 0.97 | — | 0.005 / 0.94 |
+| Top-1 grasp success (GQS) | 1.00 | 1.00 | 0.90 | 1.00 |
+| Top-1 grasp success (semantic only) | 1.00 | 1.00 | 1.00 | 1.00 |
+
+| Task encoder (sentences) | Accuracy, seen phrasings | Accuracy, **unseen** paraphrases | "use" task, unseen | Top-1 grasp, unseen |
+|---|---:|---:|---:|---:|
+| Frozen sentence encoder (MiniLM) | 0.997 | **0.935** | 0.996 | 0.92 |
+| Bag of words (no pretraining) | 0.997 | 0.750 | 0.598 | 0.78 |
+
+* The pretrained ResNet-50 learns the stability and physics targets far better than the small
+  CPU model (physics Spearman 0.97 vs 0.56), so at this scale the physics output is a reliable
+  third signal rather than a rough one.
+* On unseen layouts the physics model is ahead of the baseline (0.995 vs 0.980 accuracy, 3×
+  lower calibration error). Its top-1 lead (1.00 vs 0.90) is one image–task pair out of 10, so
+  treat that part as anecdotal.
+* The language result holds at full scale: with unfamiliar wording the bag-of-words model drops
+  to 0.60 on "use" (*"take a sip"*: 6 %), the sentence encoder stays at 0.996. The sentence
+  encoder's weak spot moved to one handover paraphrase, *"could you offer this to my colleague"*
+  (53 %).
+* The first GPU run collapsed to chance the epoch the backbone was unfrozen: BatchNorm
+  re-estimated its statistics on only 25 synthetic images. Pretrained backbones now keep their
+  ImageNet BN statistics (the weights still fine-tune); the numbers above are from after that fix.
+
 ### Not run yet
 
-The full configuration (ImageNet ResNet-50, 224 px, 10,750 samples, 60 epochs) needs a GPU and
-has not been run. [`notebooks/full_gpu_run.ipynb`](notebooks/full_gpu_run.ipynb) does the whole
-thing on a free Colab or Kaggle T4 (stratified, unseen layouts and the language experiment) and
-packs the reports into `results.zip`. A test on real phone photos (section 7 above) is also still
-to do.
+A test on real phone photos (section 7 above).
 
 ---
 
