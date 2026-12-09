@@ -165,7 +165,7 @@ losses:
 model:
   backbone: "resnet50"          # resnet18 | resnet34 | resnet50
   pretrained: true              # ImageNet weights (downloaded by torchvision)
-  freeze_backbone_epochs: 5     # backbone frozen (incl. BatchNorm stats) for N epochs
+  freeze_backbone_epochs: 5     # backbone weights frozen for N epochs (pretrained BN stats stay frozen always)
   local_features: true          # sample feature maps at the grasp point (false = global-only ablation)
   visual_dim: 256               # projection size of the global / local visual features
   point_fourier_freqs: 6        # Fourier features of (x, y)

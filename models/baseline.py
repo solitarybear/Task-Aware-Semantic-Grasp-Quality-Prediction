@@ -94,6 +94,9 @@ class SharedBackbone(nn.Module):
         self.trunk = nn.Sequential(*layers)
         self.out_dim = in_d
         self._frozen = False
+        # Keep ImageNet BatchNorm stats even after unfreezing: re-estimating them on
+        # 25 synthetic images collapsed val accuracy to chance (ResNet-50, GPU run).
+        self._bn_frozen = bool(pretrained)
 
     # ── backbone freezing ────────────────────────────────────────────────────
 
@@ -123,7 +126,7 @@ class SharedBackbone(nn.Module):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if self._frozen:
+        if self._frozen or self._bn_frozen:   # the ResNet has no dropout: eval() only pins BN
             for mod in self.backbone_modules():
                 mod.eval()
         return self

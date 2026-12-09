@@ -82,6 +82,12 @@ def test_freeze_backbone_freezes_weights_and_batchnorm(cfg):
     assert model.cls_head.weight.requires_grad
     model.unfreeze_backbone()
     assert bn.training and all(p.requires_grad for p in model.backbone_parameters())
+    # a pretrained backbone keeps its ImageNet BN stats after unfreezing (as if pretrained=True)
+    model.encoder._bn_frozen = True
+    model.train()
+    assert not bn.training and all(p.requires_grad for p in model.backbone_parameters())
+    model(*_batch(4, cfg["dataset"]["image_size"]))
+    assert torch.equal(before, bn.running_mean)
 
 
 def test_ranking_loss_edge_cases():
