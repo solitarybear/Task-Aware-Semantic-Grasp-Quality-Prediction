@@ -20,6 +20,7 @@ venv/
 
 # Private planning notes
 FUTURE_PLANS.md
+SESSION_CONTEXT.md
 
 # Experiment tracking (MLflow)
 mlruns/

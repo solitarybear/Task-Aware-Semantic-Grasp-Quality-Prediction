@@ -343,11 +343,28 @@ A test on real phone photos (section 7 above).
 
 ---
 
-## GPU run (Colab / Kaggle)
-Open [`notebooks/full_gpu_run.ipynb`](notebooks/full_gpu_run.ipynb)
-([Colab link](https://colab.research.google.com/github/solitarybear/Task-Aware-Semantic-Grasp-Quality-Prediction/blob/main/notebooks/full_gpu_run.ipynb)),
-select a T4 GPU and run all cells. It clones the repo, installs the requirements, runs a smoke test,
-then the full configuration and the extra experiments, and downloads `results.zip`.
+## GPU run (Kaggle or Colab)
+
+[`notebooks/full_gpu_run.ipynb`](notebooks/full_gpu_run.ipynb) clones the repo, installs the
+requirements, runs a smoke test, then the full configuration and the extra experiments, and packs
+the reports into `results.zip`. The whole notebook takes about 2 h on a T4.
+
+**Kaggle (recommended: runs in the background, browser can be closed)**
+1. kaggle.com → **Create → New Notebook → File → Import Notebook**, and paste the notebook's
+   GitHub URL.
+2. Right panel → *Session options*: **Accelerator = GPU T4 x2**, **Internet = on** (needs a
+   phone-verified account).
+3. **Save Version → Save & Run All (Commit)**. Close the tab if you like; the run continues
+   (12 h limit, 30 GPU-hours per week free).
+4. When the version shows *Successful*: open it → **Output** tab → download `results.zip`.
+
+**Colab (quicker to start, but the tab must stay open)**
+1. Open the [Colab link](https://colab.research.google.com/github/solitarybear/Task-Aware-Semantic-Grasp-Quality-Prediction/blob/main/notebooks/full_gpu_run.ipynb).
+2. **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**.
+3. Keep the tab open and the computer awake: free Colab disconnects idle sessions and deletes
+   the files. The last cell downloads `results.zip`.
+
+Both clone the latest `main` on every run, so pushed changes are picked up automatically.
 
 ## License
 MIT — see [LICENSE](LICENSE).
