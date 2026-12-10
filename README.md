@@ -341,26 +341,30 @@ model, ~2.1 h for the whole notebook. Single runs, seed 42.
 
 25 real photos from the web (5 per object: mugs, knives, glasses incl. beer mugs and wine glasses,
 hammers, pans), 224 px, with one hand-drawn box per part. `tools.real_photos` sampled 1,400
-labelled points (43 % positive), scored for both tasks. Evaluated with the CPU-profile checkpoints
-above, without any training on real images (section 7).
+labelled points (43 % positive), scored for both tasks. Evaluated with the CPU-profile and the GPU
+(stratified) checkpoints above, without any training on real images (section 7).
 
-| Test metric | Baseline | Physics |
-|---|---:|---:|
-| Accuracy | 0.551 | 0.569 |
-| F1 | 0.532 | 0.552 |
-| AUROC | 0.581 | 0.596 |
-| ECE ↓ | 0.415 | 0.403 |
-| Top-1 grasp success (GQS) | 0.50 | 0.54 |
-| Top-1 grasp success (semantic only) | 0.40 | 0.54 |
+| Test metric | CPU ResNet-18<br>Baseline | CPU ResNet-18<br>Physics | GPU ResNet-50<br>Baseline | GPU ResNet-50<br>Physics |
+|---|---:|---:|---:|---:|
+| Accuracy | 0.551 | 0.569 | **0.661** | 0.634 |
+| F1 | 0.532 | 0.552 | 0.500 | 0.442 |
+| AUROC | 0.581 | 0.596 | **0.754** | 0.671 |
+| ECE ↓ | 0.415 | 0.403 | 0.314 | 0.352 |
+| Top-1 grasp success (GQS) | 0.50 | 0.54 | 0.52 | 0.56 |
+| Top-1 grasp success (semantic only) | 0.40 | 0.54 | 0.62 | 0.60 |
 
-* The synthetic-only models don't transfer: accuracy is at the level of always answering
-  "bad grasp" (0.571), and AUROC is only slightly above 0.5. Points off the object are still mostly
-  rejected (0.80–0.82), but on the object itself the models can't tell the parts apart (blade
-  0.12–0.18, head 0.33–0.40).
-* The cause is the domain gap: the models learnt flat drawn shapes at fixed places, while
-  real photos have textures, backgrounds, reflections and objects in any position and size.
-  Closing it needs real training images (`--split 0.6,0.2,0.2` to fine-tune on part of the photos)
-  or a pretrained backbone with much more varied synthetic data.
+* The small CPU models trained from scratch don't transfer at all: accuracy is at the level of
+  always answering "bad grasp" (0.571) and AUROC is barely above 0.5. On the object they can't tell
+  the parts apart (blade 0.12–0.18, head 0.33–0.40).
+* The ImageNet-pretrained ResNet-50 transfers partly: AUROC 0.75, and it rejects points off the
+  object 96 % of the time (CPU: 80 %). It is still far from its 0.996 on synthetic images, and it is
+  cautious (recall 0.40: it misses many good grasps). Pretraining on real photos is what helps.
+* On real photos the physics model is not better than the baseline (AUROC 0.67 vs 0.75): the
+  physics targets were learnt on synthetic shapes and don't carry over either.
+* The cause is the domain gap: the models learnt flat drawn shapes at fixed places, while real
+  photos have textures, backgrounds, reflections and objects in any position and size. Closing it
+  needs real training images (`--split 0.6,0.2,0.2` to fine-tune on part of the photos) or much
+  more varied synthetic data.
 * Small test set (25 photos, single run): treat these numbers as a rough indication.
 
 ---
