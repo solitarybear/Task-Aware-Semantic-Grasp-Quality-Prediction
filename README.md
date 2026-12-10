@@ -358,7 +358,8 @@ labelled points (43 % positive), scored for both tasks. Evaluated with the CPU-p
   the parts apart (blade 0.12–0.18, head 0.33–0.40).
 * The ImageNet-pretrained ResNet-50 transfers partly: AUROC 0.75, and it rejects points off the
   object 96 % of the time (CPU: 80 %). It is still far from its 0.996 on synthetic images, and it is
-  cautious (recall 0.40: it misses many good grasps). Pretraining on real photos is what helps.
+  cautious (recall 0.40: it misses many good grasps). Its ImageNet pretraining (millions of real
+  photos) is what makes the difference.
 * On real photos the physics model is not better than the baseline (AUROC 0.67 vs 0.75): the
   physics targets were learnt on synthetic shapes and don't carry over either.
 * The cause is the domain gap: the models learnt flat drawn shapes at fixed places, while real
